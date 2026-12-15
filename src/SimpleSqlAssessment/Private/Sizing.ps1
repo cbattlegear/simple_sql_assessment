@@ -56,15 +56,20 @@ function Get-SsaPerformanceAnalysis {
         $sample
     })
     $summary = New-Object 'System.Collections.Generic.List[object]'
+    $missingMetrics = New-Object 'System.Collections.Generic.List[string]'
+    $metricCoverage = New-Object 'System.Collections.Generic.List[object]'
     $series = New-Object 'System.Collections.Generic.List[object]'
     $gaps = New-Object 'System.Collections.Generic.List[object]'
     $usable = 0.0
     if ($samples.Count) { $usable = [double](($samples | Measure-Object UsableSeconds -Sum).Sum) }
-    foreach ($metric in @('CpuPercent','UsedCores','MemoryGB','Iops','ThroughputMBps','LogMBps','HostIops','HostThroughputMBps','HostCpuPercent')) {
+    $usableSampleCount = @($samples | Where-Object { $_.UsableSeconds -gt 0 }).Count
+    foreach ($metric in @('CpuPercent','UsedCores','MemoryGB','HostUsedMemoryGB','Iops','ThroughputMBps','LogMBps','HostIops','HostThroughputMBps','HostCpuPercent')) {
         $values = @($samples | Where-Object { $_.UsableSeconds -gt 0 } | ForEach-Object {
             if ($metric -in @('Iops','ThroughputMBps','LogMBps')) { ($_.Databases | Measure-Object -Property $metric -Sum).Sum }
             else { Get-SsaValue $_ $metric }
         } | Where-Object { $null -ne $_ })
+        $metricCoverage.Add([pscustomobject]@{ Metric = $metric; SamplesObserved = $values.Count; UsableSamples = $usableSampleCount })
+        if (-not $values.Count -or $values.Count -lt $usableSampleCount) { $missingMetrics.Add($metric) }
         if ($values.Count) {
             $unit = 'count'; if ($metric -like '*GB') { $unit = 'GiB' } elseif ($metric -like '*MBps') { $unit = 'MiB/s' } elseif ($metric -like '*Percent') { $unit = '%' }
             $summary.Add([pscustomobject]@{ Metric = $metric; Database = ''; P95 = Get-SsaDemand $samples $metric '' $Percentile; Peak = ($values | Measure-Object -Maximum).Maximum; Unit = $unit })
@@ -88,13 +93,16 @@ function Get-SsaPerformanceAnalysis {
     foreach ($key in @($seriesBuckets.Keys | Sort-Object)) { $series.Add($seriesBuckets[$key]) }
     $wall = 0
     if ($samples.Count -gt 1) { $wall = ([datetime]$samples[-1].Timestamp - [datetime]$samples[0].Timestamp).TotalSeconds }
+    if (-not @($samples | Where-Object { $_.UsableSeconds -gt 0 -and @(Get-SsaValue $_ 'DiskPressure' @()).Count }).Count) { $missingMetrics.Add('DiskPressure') }
     [pscustomobject]@{
         State = $state.State; RequestedSeconds = $state.RequestedSeconds; SampleIntervalSeconds = Get-SsaValue $state 'SampleIntervalSeconds'; UsableSeconds = $usable; WallSeconds = $wall
+        PerformanceSource = Get-SsaValue $state 'PerformanceSource' $(if ($samples.Count) { 'LegacyWindowsAndSql' } else { 'Unavailable' })
+        MissingMetrics = $missingMetrics.ToArray(); MetricCoverage = $metricCoverage.ToArray()
         Gaps = $gaps.ToArray(); Summary = $summary.ToArray(); Series = $series.ToArray()
         Samples = $samples; Percentile = $Percentile; FileInventory = @($fileInventory.Values)
         StorageAssessment = Get-SsaStorageAssessment $samples $Percentile
         ClientDependencies = ConvertTo-SsaClientDependencies $clientObservations (Get-SsaValue $state 'SampleIntervalSeconds')
-        Notes = @('Ten-minute metric maxima are independent envelope points, not a simultaneous workload trace.', 'Per-database CPU/memory use the whole observed SQL instance as a conservative upper bound; not measured database attribution.')
+        Notes = @('Ten-minute metric maxima are independent envelope points, not a simultaneous workload trace.', 'Per-database CPU/memory use the whole observed SQL instance as a conservative upper bound; not measured database attribution.', 'SQL DMV captures do not measure host-wide CPU, non-SQL disk traffic, or disk queues. These are unavailable, not zero. SQL file latency remains measurable; assess any co-located services separately.')
     }
 }
 

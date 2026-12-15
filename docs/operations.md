@@ -21,12 +21,16 @@ does not establish absence of a feature.
 | Inbound client inventory | `VIEW SERVER STATE` through SQL 2019; `VIEW SERVER PERFORMANCE STATE` on SQL 2022+, checked explicitly before collecting all user sessions |
 | SQL Agent jobs | Read access to required msdb tables and complete job visibility; recognized roles include `SQLAgentReaderRole`, `SQLAgentOperatorRole`, or msdb `db_owner` |
 | Mail/audits/providers/credentials/triggers | Read access and complete metadata visibility for the relevant feature |
-| Windows observations | Performance-counter access on the SQL host and read access to localized Perflib registry names |
 
 This is not a request to grant `sysadmin`, `db_owner`, or `ALTER ANY LOGIN`
 automatically. Those are broad privileges. If your security policy disallows a
 particular visibility grant, retain the partial assessment and review its gaps.
 The module never grants permissions.
+
+Server permission checks use the documented
+[`HAS_PERMS_BY_NAME(NULL, NULL, permission)`](https://learn.microsoft.com/en-us/sql/t-sql/functions/has-perms-by-name-transact-sql#examples)
+form for the current server. Invalid or unavailable permission results are not
+treated as proof of complete visibility.
 
 Some evidence queries can succeed while hiding rows. The collection records
 `Collected`, `Unavailable`, or `Error`; known positive evidence is retained even
@@ -69,30 +73,38 @@ server-address match are local); other unidentifiable connections remain
 the actual machine. Host/application names and original login names are
 sensitive; these reports must not be added to the public repository.
 
-## Windows counters
+## SQL-only performance collection
 
-Performance sizing **requires** Windows and SQL observations. The Windows
-identity of the collector is separate from an optional SQL-authentication
-credential. Supplying `-Credential` does not grant remote Windows access.
+All performance observations use SQL DMVs through the existing SQL connection.
+SQL authentication and integrated SQL authentication use the same collection
+path. There is no Windows-counter collection, remote registry lookup, WMI call,
+RPC requirement, or Windows-counter opt-in mode.
 
-Remote use needs permitted performance-counter RPC access and readable remote
-registry metadata. The collector maps English counter IDs to the host's
-localized names and finds SQL's process instance by PID, including duplicate
-process names. Counter paths are matched case-insensitively, including disk
-totals, queues, and free space; lowercase paths returned by `Get-Counter` are
-valid. It does not start Remote Registry, open firewalls, change group
-membership, or elevate privileges. Run locally on the SQL host if remote
-read-only access cannot be provided.
+The collector reads CPU process times and uptime from `sys.dm_os_sys_info`,
+committed memory from `sys.dm_os_performance_counters`, process physical memory
+from `sys.dm_os_process_memory`, host memory from `sys.dm_os_sys_memory`, and
+per-file I/O and volume capacity from `sys.dm_io_virtual_file_stats` and
+`sys.dm_os_volume_stats`. Missing required CPU/memory/file measurements or
+denied DMV access fail visibly; they never become zero demand.
 
-`Test-SsaPrerequisite -SqlInstance ...` checks source/counter connectivity.
-Use `-SkipPerformance` for a static-only check or assessment.
+Host-wide CPU, non-SQL disk traffic, and disk queues are not measured. Reports
+identify these missing metrics explicitly; SQL file latency remains available.
+This sizes the SQL workload, not every co-located service on the source host.
+Existing saved host observations remain usable for offline legacy analysis.
+
+`Test-SsaPrerequisite -SqlInstance ... -Credential $credential` checks SQL and
+the actual performance DMV queries. Use `-SkipPerformance` for a static-only
+check or assessment. No OS-level access to the source host is required.
 
 ## Durable capture
 
 Capture runs in the PowerShell process; it does not create a scheduled task or
 background service. Keep that process running for collection. Default sampling
-is every 30 seconds for seven days of **usable paired observations**.
+is every 30 seconds for seven days of **usable paired SQL DMV observations**.
 Collection work is deducted from the requested sampling cadence.
+`-Duration '00:15:00'` requests 15 usable minutes; `'1.02:30:00'` requests one
+day, two hours, and 30 minutes. Use `[days.]hours:minutes:seconds`, not
+`days:hours:minutes`. Capture observes workload and does not generate load.
 
 Each committed observation is an atomically published, sequential JSON segment
 with a SHA-256 checksum. The checkpoint is also atomic; a single-writer file
@@ -120,6 +132,74 @@ until the requested usable duration is reached. Never edit `capture.json` to
 shorten or restart a run. Changed hosts/failover identity, database membership,
 or database names require a fresh static collection. Corrupted or missing
 committed observations are errors, not silently discarded data.
+New checkpoints include `PerformanceSource=SqlDmv` in their configuration hash.
+Legacy Windows/SQL captures remain readable offline and completed captures can
+be reopened, but incomplete legacy captures cannot be extended by this
+DMV-only collector. Create a fresh collection instead of mixing measurement
+sources in one capture.
+
+## Authentication and long captures
+
+All SQL-connected commands accept `-Authentication Auto|Windows|Sql|EntraInteractive|
+EntraManagedIdentity|EntraServicePrincipal|EntraDefault`, plus optional `-UserId`
+where supported. `Auto` preserves existing behavior: Windows integrated authentication
+without `-Credential`, SQL authentication with it. It never silently selects Entra.
+`EntraInteractive` supports MFA and an optional account hint in `-UserId`.
+`EntraManagedIdentity` uses the collector host's identity, not the SQL server's:
+omit `-UserId` for system-assigned, or supply a user-assigned identity's client ID.
+`EntraDefault` discovers an existing identity using the pinned driver's Azure Identity
+chain; it does not initiate browser sign-in. Its optional `-UserId` selects a
+user-assigned managed identity client ID, not an interactive user account.
+The selected default identity can change when host configuration changes, so use
+a specific mode for production automation.
+
+`EntraServicePrincipal` requires `-Credential`: username is the application client
+ID and password is its client secret. Retrieve it from a protected secret source
+or `Get-Credential`; never put the secret in a script, CLI argument, or log.
+SQL passwords and service principal secrets use `SqlCredential` with a read-only
+`SecureString` copy, not a plaintext connection-string password.
+Other Entra modes reject `-Credential`. `-UserId` is not accepted with Windows,
+SQL, or service principal authentication. Deprecated Entra password authentication
+and caller-supplied access tokens are not exposed.
+
+The pinned SqlClient already supplies these four Entra authentication providers
+on both supported PowerShell editions. Entra connections keep encryption and
+certificate validation enabled and use a 120-second connection/authentication
+timeout. Certificate trust remains a separate explicit opt-out. Driver token
+acquisition/caching is used for each connection; the module never stores a
+fixed access token. An open authenticated SQL session is not deliberately
+reopened when a token ages. A broken connection is closed before retrying,
+so SqlClient can authenticate a new session. Failed samples rebaseline and
+use the existing bounded retries; continuing errors leave a resumable checkpoint.
+
+For multi-day unattended captures prefer managed identity, service principal, or
+a suitably configured default chain. Interactive sign-in can require user
+interaction again after policy changes or reconnects; it cannot guarantee an
+unattended multi-day capture. Authentication failure never falls back to Windows
+or SQL authentication.
+
+Authentication mode, user hints, credentials, and tokens are not saved to bundles,
+checkpoints, or reports. Repeat the options when starting a separate capture or
+resuming after interruption, even if the original static collection used Entra:
+
+```powershell
+Resume-SsaPerformanceCapture -CollectionPath 'C:\Assessments\Server01\collection' `
+    -Authentication EntraInteractive
+
+# Or, for a capture using a user-assigned managed identity on this Azure host:
+Resume-SsaPerformanceCapture -CollectionPath 'C:\Assessments\Server01\collection' `
+    -Authentication EntraManagedIdentity -UserId '<managed-identity-client-id>'
+```
+
+Configure Entra on the source separately and grant the identity the read-only
+assessment permissions above, including connection access to `master`, `msdb`,
+and the user databases. Selecting Entra does not turn an Azure SQL/Fabric endpoint
+into a supported SQL Server assessment source. No Copilot account connection is
+required by this module; the collector's SQL/Entra host configuration is what matters.
+
+References:
+[SqlClient Entra authentication modes](https://learn.microsoft.com/en-us/sql/connect/ado-net/sql/azure-active-directory-authentication)
+and [Entra authentication for SQL Server](https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/azure-ad-authentication-sql-server-overview).
 
 Ctrl+C/interruption retains committed evidence. After a process crash, the OS
 releases the lock; the lock file may remain harmlessly on disk. A staging `.tmp`
@@ -135,10 +215,19 @@ disk-capacity planning. No automatic retention or source-data deletion is perfor
 
 ## Security and artifact handling
 
+HTML exports use a plain report header with the source instance and generation
+time. The initial view shows migration readiness, grouped blockers, outstanding
+review requirements, and compact sizing/cost comparisons. Repeated warnings and
+technical evidence are collapsed; links to findings, coverage, alternatives, or
+itemized prices reveal the corresponding details. Printing excludes the technical
+appendix rather than expanding every diagnostic. JSON/CSV remain complete, and
+report-handling notes are in Assumptions.
+
 Connections encrypt traffic and validate certificates by default. Only use
 `-TrustServerCertificate` after evaluating the resulting loss of certificate
-validation. Credentials are not persisted; SQL passwords use `SqlCredential`
-and `SecureString`, not connection-string password text.
+validation. Credentials are not persisted; SQL passwords and Entra service
+principal secrets use `SqlCredential` and `SecureString`, not connection-string
+password text.
 
 Relative output and collection paths resolve against the current PowerShell
 filesystem location (`Get-Location`), not the process working directory.

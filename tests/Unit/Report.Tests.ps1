@@ -340,4 +340,58 @@ Describe 'Export-SsaAssessment' {
         }
         $html | Should -Not -Match '__SSA_DATA__|__SSA_STYLES__|__SSA_SCRIPT__'
     }
+    It 'uses a plain report title without a slogan or top warning banner' {
+        $paths = Export-SsaAssessment -Assessment (New-ReportFixture) -OutputPath (Join-Path $script:reportTestRoot 'plain-header')
+        $html = [IO.File]::ReadAllText($paths.HtmlPath)
+        $html | Should -Match '<title>SQL Server assessment report</title>'
+        $html | Should -Match '<h1>SQL Server assessment report</h1>'
+        $html | Should -Not -Match 'Three targets\. Evidence first\.|class="eyebrow"|<aside|aria-label="Report limitations"'
+        $html | Should -Match 'Review before sharing'
+        $html | Should -Match 'Sizing was not requested\.'
+        $html | Should -Match 'Pricing was not requested\.'
+    }
+    It 'keeps migration decisions visible and the complete technical appendix collapsed' {
+        $paths = Export-SsaAssessment -Assessment (New-ReportFixture) -OutputPath (Join-Path $script:reportTestRoot 'compact')
+        $html = [IO.File]::ReadAllText($paths.HtmlPath)
+        $sectionOrder = @('comparison', 'migration-sizing', 'migration-work')
+        $navigation = [regex]::Match($html, '(?s)<nav\b.*?</nav>').Value
+        $previousSection = -1
+        $previousLink = -1
+        foreach ($id in $sectionOrder) {
+            $html | Should -Match ('<section id="' + $id + '"')
+            $sectionPosition = $html.IndexOf('<section id="' + $id + '"')
+            $linkPosition = $navigation.IndexOf('href="#' + $id + '"')
+            $sectionPosition | Should -BeGreaterThan $previousSection
+            $linkPosition | Should -BeGreaterThan $previousLink
+            $previousSection = $sectionPosition
+            $previousLink = $linkPosition
+        }
+        $html | Should -Match '<details id="migration-warnings">'
+        $html | Should -Match '<details id="technical-details" class="technical-details">'
+        $html | Should -Not -Match '<details[^>]+\bopen\b|class="target-grid"|querySelectorAll\("details"\)'
+        $html | Should -Match 'if \(node\.tagName === "DETAILS"\) node\.open = true'
+        $html | Should -Match '(?s)@media print.*?#technical-details \{ display: none; \}'
+        $html | Should -Match 'Manual review remains for|Incomplete rule coverage:'
+        $html | Should -Match 'quote\.Status === "Complete" && isAmount\(quote\.TotalMonthly\)'
+        $embedded = Read-EmbeddedAssessment $paths.HtmlPath
+        $embedded.Recommendations.Count | Should -Be 1
+        $embedded.Prices.Count | Should -Be 2
+        $embedded.Prices[0].Status | Should -Be Partial
+        $embedded.Prices[0].TotalMonthly | Should -Be 123.45
+    }
+    It 'orders target sizing by readiness and complete cost with a collapsed SQL Database breakdown' {
+        $paths = Export-SsaAssessment -Assessment (New-ReportFixture) -OutputPath (Join-Path $script:reportTestRoot 'sizing-comparison')
+        $html = [IO.File]::ReadAllText($paths.HtmlPath)
+        $html | Should -Match '\.sort\(compareTargets\)'
+        $html | Should -Match 'compareCost\(left\.MonthlyPayg, right\.MonthlyPayg\)'
+        $html | Should -Match 'databaseDetails\.id = "sql-database-sizing"'
+        $html | Should -Match 'Per-database sizing and cost'
+        $html | Should -Match 'Aggregate: summary\.Target === "SqlDatabase"'
+        $html | Should -Match 'detailCell\.colSpan = sizingColumns\.length'
+        $html | Should -Not -Match 'databaseDetails\.open = true'
+        $embedded = Read-EmbeddedAssessment $paths.HtmlPath
+        $embedded.Targets[0].Target | Should -Be SqlDatabase
+        $embedded.Targets[1].MonthlyPayg | Should -Be 123.45
+        $embedded.Recommendations.Count | Should -Be 1
+    }
 }

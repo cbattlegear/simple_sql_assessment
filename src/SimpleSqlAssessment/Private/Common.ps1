@@ -95,8 +95,38 @@ function Initialize-SsaSqlLibrary {
     $script:SsaSqlLibraryValidated = $true
 }
 
+function Resolve-SsaSqlAuthentication {
+    param(
+        [ValidateSet('Auto','Windows','Sql','EntraInteractive','EntraManagedIdentity','EntraServicePrincipal','EntraDefault')]
+        [string]$Authentication = 'Auto',
+        [pscredential]$Credential,
+        [string]$UserId
+    )
+    if ($Authentication -eq 'Auto') {
+        if ($Credential) { $Authentication = 'Sql' }
+        else { $Authentication = 'Windows' }
+    }
+    if ($Authentication -in @('Sql','EntraServicePrincipal')) {
+        if (-not $Credential) { throw "-Authentication $Authentication requires -Credential." }
+    } elseif ($Credential) { throw "-Credential cannot be combined with -Authentication $Authentication." }
+    if ($UserId) {
+        if ([string]::IsNullOrWhiteSpace($UserId)) { throw '-UserId must not be whitespace.' }
+        if ($Authentication -notin @('EntraInteractive','EntraManagedIdentity','EntraDefault')) {
+            throw '-UserId is only supported for EntraInteractive, EntraManagedIdentity, or EntraDefault. For SQL or service principal authentication, use the username in -Credential.'
+        }
+    }
+    return $Authentication
+}
+
 function New-SsaSqlConnection {
-    param([string]$SqlInstance, [string]$Database = 'master', [pscredential]$Credential, [switch]$TrustServerCertificate)
+    param(
+        [string]$SqlInstance, [string]$Database = 'master', [pscredential]$Credential, [switch]$TrustServerCertificate,
+        [ValidateSet('Auto','Windows','Sql','EntraInteractive','EntraManagedIdentity','EntraServicePrincipal','EntraDefault')]
+        [string]$Authentication = 'Auto',
+        [string]$UserId
+    )
+    $ErrorActionPreference = 'Stop'
+    $Authentication = Resolve-SsaSqlAuthentication -Authentication $Authentication -Credential $Credential -UserId $UserId
     Initialize-SsaSqlLibrary
     $builder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder
     $builder['Data Source'] = $SqlInstance
@@ -105,7 +135,21 @@ function New-SsaSqlConnection {
     $builder['Encrypt'] = 'True'
     $builder['TrustServerCertificate'] = [bool]$TrustServerCertificate
     $builder['Connect Timeout'] = 15
-    $builder['Integrated Security'] = -not [bool]$Credential
+    $builder['Integrated Security'] = $Authentication -eq 'Windows'
+    $entraMethods = @{
+        EntraInteractive = 'Active Directory Interactive'
+        EntraManagedIdentity = 'Active Directory Managed Identity'
+        EntraServicePrincipal = 'Active Directory Service Principal'
+        EntraDefault = 'Active Directory Default'
+    }
+    if ($entraMethods.ContainsKey($Authentication)) {
+        $builder['Authentication'] = $entraMethods[$Authentication]
+        $builder['Connect Timeout'] = 120
+        if ($UserId) { $builder['User ID'] = $UserId }
+        if (-not [Microsoft.Data.SqlClient.SqlAuthenticationProvider]::GetProvider($builder.Authentication)) {
+            throw "The loaded SQL driver has no provider for -Authentication $Authentication. Use a fresh PowerShell process with the pinned SqlServer module."
+        }
+    }
     $connection = New-Object Microsoft.Data.SqlClient.SqlConnection($builder.ConnectionString)
     if ($Credential) {
         $password = $Credential.Password.Copy()
@@ -123,6 +167,7 @@ function Invoke-SsaQuery {
     $command.CommandTimeout = $TimeoutSeconds
     $reader = $null
     try {
+        if ($Connection.State -eq 'Broken') { $Connection.Close() }
         if ($Connection.State -ne 'Open') { $Connection.Open() }
         $reader = $command.ExecuteReader()
         $rows = New-Object 'System.Collections.Generic.List[object]'

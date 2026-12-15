@@ -45,6 +45,9 @@ function Invoke-SsaAssessment {
         [ValidatePattern('^[A-Z]{3}$')][string]$Currency = 'USD',
         [ValidateRange(1,8784)][double]$HoursPerMonth = 730,
         [pscredential]$Credential, [switch]$TrustServerCertificate,
+        [ValidateSet('Auto','Windows','Sql','EntraInteractive','EntraManagedIdentity','EntraServicePrincipal','EntraDefault')]
+        [string]$Authentication = 'Auto',
+        [string]$UserId,
         [switch]$SkipPerformance, [switch]$Offline,
         [timespan]$Duration = ([timespan]::FromDays(7)),
         [ValidateRange(1,3600)][double]$SampleIntervalSeconds = 30,
@@ -59,10 +62,12 @@ function Invoke-SsaAssessment {
     )
     $ErrorActionPreference = 'Stop'
     if ($Offline -and $PSCmdlet.ParameterSetName -eq 'Live') { throw '-Offline requires a local -CollectionPath, not a live SQL instance.' }
+    $null = Resolve-SsaSqlAuthentication -Authentication $Authentication -Credential $Credential -UserId $UserId
+    $authenticationOptions = @{ Authentication = $Authentication; UserId = $UserId; Credential = $Credential; TrustServerCertificate = $TrustServerCertificate }
     $OutputPath = Resolve-SsaFileSystemPath $OutputPath
     if ($PSCmdlet.ParameterSetName -eq 'Live') {
         $CollectionPath = Join-Path $OutputPath 'collection'
-        $bundle = New-SsaCollection -SqlInstance $SqlInstance -CollectionPath $CollectionPath -Credential $Credential -TrustServerCertificate:$TrustServerCertificate -ErrorAction Stop
+        $bundle = New-SsaCollection -SqlInstance $SqlInstance -CollectionPath $CollectionPath @authenticationOptions -ErrorAction Stop
     } else {
         $CollectionPath = Resolve-SsaFileSystemPath $CollectionPath
         $bundle = Read-SsaBundle $CollectionPath
@@ -83,13 +88,13 @@ function Invoke-SsaAssessment {
     Update-SsaTargetSummary $result
     $null = Export-SsaAssessment -Assessment $result -OutputPath $OutputPath
     if ($PSCmdlet.ParameterSetName -eq 'Live' -and -not $SkipPerformance) {
-        Write-Information "Static assessment is available at $(Join-Path $OutputPath 'assessment.html'). Performance capture now requires Windows counters; interruption is resumable." -InformationAction Continue
+        Write-Information "Static assessment is available at $(Join-Path $OutputPath 'assessment.html'). Performance capture uses SQL DMVs through the SQL connection; interruption is resumable." -InformationAction Continue
         try {
-            $null = Start-SsaPerformanceCapture -CollectionPath $CollectionPath -Duration $Duration -SampleIntervalSeconds $SampleIntervalSeconds -Credential $Credential -TrustServerCertificate:$TrustServerCertificate
+            $null = Start-SsaPerformanceCapture -CollectionPath $CollectionPath -Duration $Duration -SampleIntervalSeconds $SampleIntervalSeconds @authenticationOptions
         } catch {
             $result.Performance.State = 'FailedResumable'
             $result.ClientDependencies = Get-SsaClientDependencies $bundle $CollectionPath
-            $result.Diagnostics += [pscustomobject]@{ Code = 'CaptureFailed'; Message = 'Performance collection failed; retain static results and use Resume-SsaPerformanceCapture after fixing SQL/Windows access.' }
+            $result.Diagnostics += [pscustomobject]@{ Code = 'CaptureFailed'; Message = 'Performance collection failed; retain static results and use Resume-SsaPerformanceCapture after fixing SQL connectivity or DMV permissions.' }
             Update-SsaTargetSummary $result
             $null = Export-SsaAssessment -Assessment $result -OutputPath $OutputPath
             throw

@@ -30,12 +30,19 @@ function New-TestRawSample {
     [pscustomobject]@{
         Timestamp = ([datetime]'2026-01-01T00:00:00Z').AddSeconds($Second).ToString('o')
         SourceIdentity = 'fixture-identity'; SqlProcessId = $ProcessId; StartTime = $StartTime
-        MemoryGB = 1.0
-        Windows = [pscustomobject]@{ CpuPercent = 10.0; UsedCores = 0.4; HostCpuPercent = 15.0; WorkingSetGB = 1.0; HostIops = 10.0; HostThroughputMBps = 1.0 }
+        PerformanceSource = 'SqlDmv'; MemoryGB = 1.0; HostUsedMemoryGB = 8.0
+        SqlCpu = [pscustomobject]@{ KernelTimeMs = 100000L+$Second*100L; UserTimeMs = 200000L+$Second*300L; UptimeMs = 1000000L+$Second*1000L; LogicalProcessors = 4 }
         Files = @(
-            [pscustomobject]@{ DatabaseId = 5; DatabaseName = 'App'; FileId = 1; FileGuid = 'a'; Type = 'ROWS'; SizeMB = 1024.0; Reads = $Second*10L; Writes = $Second*5L; ReadBytes = $Second*81920L; WriteBytes = $Second*40960L; ReadStallMs = $Second*1L; WriteStallMs = $Second*1L },
-            [pscustomobject]@{ DatabaseId = 2; DatabaseName = 'tempdb'; FileId = 1; FileGuid = 't'; Type = 'ROWS'; SizeMB = 128.0; Reads = $Second*1L; Writes = $Second*1L; ReadBytes = $Second*8192L; WriteBytes = $Second*8192L; ReadStallMs = $Second*1L; WriteStallMs = $Second*1L }
+            [pscustomobject]@{ DatabaseId = 5; DatabaseName = 'App'; FileId = 1; FileGuid = 'a'; Type = 'ROWS'; SizeMB = 1024.0; Reads = $Second*10L; Writes = $Second*5L; ReadBytes = $Second*81920L; WriteBytes = $Second*40960L; ReadStallMs = $Second*1L; WriteStallMs = $Second*1L; Volume='C:\'; VolumeTotalBytes=100GB; VolumeAvailableBytes=10GB },
+            [pscustomobject]@{ DatabaseId = 2; DatabaseName = 'tempdb'; FileId = 1; FileGuid = 't'; Type = 'ROWS'; SizeMB = 128.0; Reads = $Second*1L; Writes = $Second*1L; ReadBytes = $Second*8192L; WriteBytes = $Second*8192L; ReadStallMs = $Second*1L; WriteStallMs = $Second*1L; Volume='C:\'; VolumeTotalBytes=100GB; VolumeAvailableBytes=10GB }
         )
+    }
+}
+
+function New-TestSqlResource {
+    [pscustomobject]@{
+        StartTime='stable'; UptimeMs=1000000L; KernelTimeMs=100000L; UserTimeMs=200000L
+        ProcessMemoryKB=1048576L; HostTotalMemoryKB=16777216L; HostAvailableMemoryKB=8388608L
     }
 }
 
@@ -68,7 +75,7 @@ function Save-ObservedBundle {
     }
     & $module {
         param($root,$id)
-        Write-SsaJson (Join-Path $root 'capture.json') ([pscustomobject]@{SchemaVersion='1.0';CollectionId=$id;State='Completed';RequestedSeconds=60;UsableSeconds=60;StartedAt='2026-01-01T00:00:00Z';LastSequence=3;SampleIntervalSeconds=30;ConfigurationHash=Get-SsaHash ('{0:R}|{1:R}' -f [double]60,[double]30)})
+        Write-SsaJson (Join-Path $root 'capture.json') ([pscustomobject]@{SchemaVersion='1.0';CollectionId=$id;PerformanceSource='SqlDmv';State='Completed';RequestedSeconds=60;UsableSeconds=60;StartedAt='2026-01-01T00:00:00Z';LastSequence=3;SampleIntervalSeconds=30;ConfigurationHash=Get-SsaCaptureConfigurationHash 60 30 'SqlDmv'})
     } $Path $bundle.CollectionId
     return $bundle
 }

@@ -62,9 +62,14 @@ evidence or unresolved job SQL remains an explicit coverage review.
 
 The VM pack has **six separately scoped checks**: engine version/upgrade,
 compatibility level, edition features, instance objects, external dependencies,
-and migration prerequisites. It does not apply PaaS restrictions to VMs or
-claim historical Upgrade Advisor parity. Upgrades, downgrade risks, restore
-paths, OS/image support, and application behavior need operator validation.
+and migration prerequisites. All are advisory: SQL Server on an Azure VM can
+preserve the source engine version and edition, which are the defaults.
+PaaS feature restrictions are not applied to VMs. Explicit version/edition changes,
+restore paths, OS support, and application behavior remain visible warnings,
+not VM platform blockers. Routine migration tasks result in `ReadyWithWarnings`;
+missing collected evidence can still result in `Unknown`. Hardware sizing,
+edition resource limits, and no-fit recommendations remain separate constraints.
+The VM pack does not claim exhaustive Upgrade Advisor coverage.
 
 ## Observed inbound client dependencies
 
@@ -99,11 +104,33 @@ context, not proof of a database dependency.
 
 ## Performance and demand
 
-Usable observations pair Windows host/process CPU and memory with SQL committed
-memory and cumulative per-file I/O. SQL file counters provide elapsed-time
-IOPS, throughput, log-write rate, and allocated data/log/tempdb sizes.
-The process working set provides a floor for SQL memory; host used memory is
-also considered for VM sizing when available.
+Usable observations pair **SQL DMVs only**, through one SQL connection:
+
+| Measurement | Source and calculation |
+| --- | --- |
+| SQL CPU | Deltas of `process_kernel_time_ms + process_user_time_ms` in `sys.dm_os_sys_info`, divided by the delta of its monotonic `ms_ticks`, yield used logical cores. Multiply by 100 and divide by source logical processors for SQL process CPU percent. |
+| SQL memory | Larger of `Total Server Memory (KB)` from `sys.dm_os_performance_counters` and `physical_memory_in_use_kb` from `sys.dm_os_process_memory`, converted to GiB; do not sum overlapping allocations. |
+| Host used memory | `total_physical_memory_kb - available_physical_memory_kb` from `sys.dm_os_sys_memory`, converted to GiB; considered conservatively for VM sizing. |
+| Database/file I/O | Successive `sys.dm_io_virtual_file_stats` read/write, byte, and stall counters yield elapsed-time IOPS, throughput, log-write rate, and per-operation latency. File allocation supplies data/log/tempdb sizes. |
+| Volume space | `sys.dm_os_volume_stats` supplies capacity and available bytes for SQL file volumes. Duplicate volumes are grouped, retaining minimum observed free space in that observation; absent volume evidence stays unknown. |
+
+CPU and file counters require a baseline; SQL restart/PID changes, decreasing
+counters, non-increasing server uptime, CPU topology changes, and long gaps
+invalidate the rate interval. Memory is an instantaneous snapshot, not an
+interval average. The committed-memory counter must have snapshot
+`cntr_type=65792`; cumulative counters are not mistaken for instantaneous rates.
+See Microsoft's [CPU/time DMV](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-sys-info-transact-sql),
+[counter types](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-performance-counters-transact-sql),
+[process memory](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-process-memory-transact-sql),
+and [host memory](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-sys-memory-transact-sql)
+references.
+
+Host-wide CPU, whole-host/non-SQL disk traffic, and disk queues are **not
+collected**. Missing values remain null (queues have no observations), appear
+in report coverage, and are not zero demand. SQL workload sizing remains
+available without them. Assess any additional co-located services separately.
+Legacy saved observations retain their original CPU/host semantics for offline
+analysis; new captures never collect Windows counters.
 
 Sizing defaults:
 
@@ -136,7 +163,7 @@ uses the source instance. No hardware-generation CPU uplift is invented.
 | --- | --- |
 | SQL Database | One independent recommendation scope per source database. Database file I/O, log-write rate, and storage are scoped to that database; whole-instance SQL CPU, memory, and tempdb remain conservative upper bounds. GP, BC, and Hyperscale are separate tier alternatives. |
 | Managed Instance | One source-instance scope. SQL CPU/memory and simultaneously aggregated file I/O size the instance. User/system data/log allocations, database/file counts, tempdb, per-file capacity, regional hardware/storage limits, and log rates constrain GP, next-gen GP, and BC alternatives. All standalone core sizes and exact premium flexible-memory allocations compete within each tier. Next-gen provisioned IOPS also satisfy required throughput; GP/next-gen remote I/O excludes local tempdb. Classic GP per-file performance and per-database log rates still require layout-specific verification. |
-| SQL VM | One source-instance/host scope. Use the larger SQL/host CPU envelope, and the larger of SQL memory plus OS reserve or observed host-used memory, with headroom. SQL/host aggregate I/O, managed-disk roles, VM remote I/O caps, attachment counts, target SQL version/edition, and local-tempdb policy constrain the VM. No HA/DR replicas are added. |
+| SQL VM | One source SQL workload scope. Use measured SQL CPU, and the larger of SQL memory plus OS reserve or observed DMV host-used memory, with headroom. SQL aggregate file I/O, managed-disk roles, VM remote I/O caps, attachment counts, target SQL version/edition, and local-tempdb policy constrain the VM. Historical host CPU/I/O floors still apply when analyzing legacy evidence; missing host metrics are not synthesized. No HA/DR replicas are added. |
 
 Known CPU, memory, storage, IOPS, throughput, log, database-count, tempdb,
 version/edition, and disk constraints reject unsuitable configurations.
@@ -252,9 +279,9 @@ or a same-volume average queue >=2 **with** SQL file latency >=5ms; also
 preserve source service already <=1ms. Otherwise all three SSD classes remain
 eligible. Queue depth alone does not prove a bottleneck on parallel SSDs.
 These are explicit assessment heuristics, not manufacturer queue limits.
-Windows counters average the one-second counter observation, not the entire
-30-second SQL interval; sampled interval weights approximate pressure and
-do not establish continuous queueing. SQL latency includes the full I/O
+New SQL-only captures have no queue measurements; the queue branch applies
+only to saved legacy evidence. Sampled interval weights approximate pressure
+and do not establish continuous queueing. SQL latency includes the full I/O
 path and can reflect issues other than disk service.
 
 For each eligible PAYG/AHB scenario, the suggestion is the least expensive

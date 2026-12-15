@@ -92,6 +92,48 @@ Describe 'Published rule accounting' {
         @($evaluation.Evaluations | Where-Object { $_.Target -eq $Target -and $_.RuleId -eq $Id -and $_.Status -eq 'Pass' }).Count | Should -Be 0
     }
 }
+Describe 'SQL VM compatibility advisories' {
+    It 'treats every VM check as advisory and defaults to the source version and edition' {
+        $bundle = New-TestBundle
+        $bundle.Source.Edition = 'Enterprise Edition'
+        Set-TestEvidence $bundle 'Jobs' @([pscustomobject]@{Name='Job';Subsystem='PowerShell'})
+        Set-TestEvidence $bundle 'Principals' @([pscustomobject]@{Name='DOMAIN\App'})
+        Set-TestEvidence $bundle 'LinkedServers' @([pscustomobject]@{Name='Remote';Provider='OraOLEDB.Oracle'})
+        Set-TestEvidence $bundle 'SkuFeatures' @([pscustomobject]@{FeatureName='Partitioning'}) 'App'
+        @((Get-SsaAssessmentRule -Target SqlVm) | Where-Object Category -NE Warning).Count | Should -Be 0
+        $result = & $script:module {param($b,$c) Invoke-SsaVmRules $b 0 '' $c} $bundle $script:catalog
+        @($result.Findings | Where-Object Category -NE Warning).Count | Should -Be 0
+        @($result.Evaluations | Where-Object Status -EQ NeedsReview).Count | Should -Be 0
+        @($result.Evaluations | Where-Object { $_.RuleId -in @('VmEngineVersion','VmCompatibilityLevel','VmEditionFeatures') -and $_.Status -eq 'Pass' }).Count | Should -Be 3
+        @($result.Findings | Where-Object RuleId -EQ VmInstanceDependencies).Count | Should -Be 1
+        @($result.Findings | Where-Object RuleId -EQ VmMigrationPrerequisites).Count | Should -Be 1
+    }
+    It 'retains explicit version, compatibility, and edition constraints as warnings rather than platform blockers' {
+        $bundle = New-TestBundle
+        $bundle.Databases[0].CompatibilityLevel = 160
+        Set-TestEvidence $bundle 'SkuFeatures' @([pscustomobject]@{FeatureName='EnterpriseFeature'}) 'App'
+        $result = & $script:module {param($b,$c) Invoke-SsaVmRules $b 15 'Standard' $c} $bundle $script:catalog
+        @($result.Findings | Where-Object Category -NE Warning).Count | Should -Be 0
+        @($result.Findings | Where-Object { $_.RuleId -in @('VmEngineVersion','VmCompatibilityLevel','VmEditionFeatures') }).Count | Should -Be 3
+        @($result.Findings | Where-Object RuleId -EQ VmEngineVersion)[0].Message | Should -BeLike '*explicitly selected*'
+    }
+    It 'keeps intentionally requested upgrades advisory' {
+        $bundle = New-TestBundle
+        $result = & $script:module {param($b,$c) Invoke-SsaVmRules $b 17 '' $c} $bundle $script:catalog
+        $upgrade = @($result.Findings | Where-Object RuleId -EQ VmEngineVersion)
+        $upgrade.Count | Should -Be 1
+        $upgrade[0].Category | Should -Be Warning
+        $upgrade[0].Message | Should -BeLike '*upgrade was explicitly selected*'
+    }
+    It 'preserves genuine evidence gaps instead of treating routine VM migration tasks as unknown' {
+        $bundle = New-TestBundle
+        @($bundle.Evidence | Where-Object Kind -EQ SkuFeatures)[0].Status = 'Unavailable'
+        @($bundle.Evidence | Where-Object Kind -EQ Jobs)[0].Status = 'Error'
+        $result = & $script:module {param($b,$c) Invoke-SsaVmRules $b 0 '' $c} $bundle $script:catalog
+        @($result.Evaluations | Where-Object { $_.RuleId -in @('VmEditionFeatures','VmInstanceDependencies') -and $_.Status -eq 'NeedsReview' }).Count | Should -Be 2
+        @($result.Findings | Where-Object Category -NE Warning).Count | Should -Be 0
+    }
+}
 Describe 'T-SQL evidence boundaries' {
     It 'keeps Windows identities and SQL Agent job content non-blocking while retaining module blockers' {
         $bundle = New-TestBundle

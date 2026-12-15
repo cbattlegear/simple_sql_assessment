@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
-  <title>SQL assessment | Offline review</title>
+  <title>SQL Server assessment report</title>
   <script>
   (() => {
     const param = new URLSearchParams(window.location.search).get("scoutTheme");
@@ -20,28 +20,44 @@
   <a class="skip-link" href="#comparison">Skip to assessment</a>
   <header class="page-header">
     <div>
-      <p class="eyebrow">Simple SQL Assessment / Offline snapshot</p>
-      <h1>Three targets. Evidence first.</h1>
+      <h1>SQL Server assessment report</h1>
       <p id="snapshot-meta"></p>
     </div>
     <button type="button" id="print-report">Print report</button>
   </header>
-  <aside class="notice" aria-label="Report limitations">
-    Readiness, sizing confidence, and price completeness are independent. Lower cost does not establish a preferred target.
-    This snapshot can contain sensitive identifiers. It is not automatically safe to share. Reload to view a regenerated export.
-  </aside>
   <nav aria-label="Report sections">
-    <a href="#comparison">Comparison</a><a href="#inventory">Inventory</a><a href="#clients">Client dependencies</a>
-    <a href="#findings">Findings</a><a href="#coverage">Rule coverage</a>
-    <a href="#performance">Performance</a><a href="#recommendations">Recommendations</a>
-    <a href="#pricing">Pricing</a><a href="#provenance">Assumptions</a>
+    <a href="#comparison">Migration options</a><a href="#migration-sizing">Sizing and cost</a>
+    <a href="#migration-work">Required work</a><a href="#technical-details">Technical details</a>
   </nav>
   <main>
     <noscript>This interactive report requires JavaScript enabled locally. The assessment.json and CSV exports contain the same review data without JavaScript.</noscript>
     <section id="comparison" aria-labelledby="comparison-title">
-      <div class="section-heading"><h2 id="comparison-title">Target comparison</h2><span>Compatibility ≠ sizing ≠ pricing</span></div>
-      <div id="target-cards" class="target-grid"></div>
+      <h2 id="comparison-title">Migration options</h2>
+      <p id="migration-context" class="muted"></p>
+      <div id="target-cards"></div>
+      <p id="migration-capture" class="muted"></p>
     </section>
+    <section id="migration-sizing" aria-labelledby="migration-sizing-title">
+      <h2 id="migration-sizing-title">Sizing and monthly cost</h2>
+      <div id="migration-sizing-table"></div>
+      <p class="muted">Ordered by readiness, then lowest total PAYG cost; unpriced options follow priced options within each readiness group.
+        Expand SQL Database for per-database sizing and costs. One option per database or instance: a completely priced VM latency suggestion where available,
+        otherwise the lowest complete PAYG quote. Unpriced options show the smallest sized configuration.</p>
+      <p id="migration-price-basis" class="muted"></p>
+      <a href="#recommendations">All SKU alternatives and sizing evidence</a> &middot; <a href="#pricing">Itemized pricing</a>
+    </section>
+    <section id="migration-work" aria-labelledby="migration-work-title">
+      <h2 id="migration-work-title">Required migration work</h2>
+      <div id="migration-actions"></div>
+      <div id="migration-reviews"></div>
+      <details id="migration-warnings">
+        <summary>Warnings and migration planning</summary>
+        <div id="migration-warning-table"></div>
+      </details>
+      <a href="#findings">All findings and affected objects</a>
+    </section>
+    <details id="technical-details" class="technical-details">
+      <summary>Technical details and complete evidence</summary>
     <section id="inventory" aria-labelledby="inventory-title">
       <h2 id="inventory-title">Source inventory</h2>
       <div id="source-summary"></div><div id="inventory-content"></div>
@@ -100,8 +116,9 @@
       <h2 id="provenance-title">Assumptions, diagnostics, and provenance</h2>
       <div id="provenance-content"></div>
     </section>
+    </details>
   </main>
-  <footer>Generated locally by Simple SQL Assessment. No automatic network requests. Documentation links open only when selected.</footer>
+  <footer>Simple SQL Assessment</footer>
   <script type="application/json" id="ssa-data">__SSA_DATA__</script>
   <script>/*__SSA_SCRIPT__*/</script>
 </body>

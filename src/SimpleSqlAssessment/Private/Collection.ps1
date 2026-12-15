@@ -46,7 +46,7 @@ function Get-SsaSource {
 
 function Get-SsaServerVisibility {
     param($Connection)
-    $rows = @(Invoke-SsaQuery $Connection "SELECT IS_SRVROLEMEMBER('sysadmin') AS IsSysadmin, HAS_PERMS_BY_NAME(NULL,'SERVER','VIEW ANY DEFINITION') AS ViewDefinition,HAS_PERMS_BY_NAME(NULL,'SERVER','VIEW ANY DATABASE') AS ViewDatabases,HAS_PERMS_BY_NAME(NULL,'SERVER','ALTER ANY LOGIN') AS ViewLogins;")
+    $rows = @(Invoke-SsaQuery $Connection "SELECT IS_SRVROLEMEMBER('sysadmin') AS IsSysadmin, HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION') AS ViewDefinition,HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE') AS ViewDatabases,HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY LOGIN') AS ViewLogins;")
     return $rows[0]
 }
 
@@ -68,9 +68,14 @@ function New-SsaCollection {
         [Parameter(Mandatory)][string]$SqlInstance,
         [Parameter(Mandatory)][string]$CollectionPath,
         [pscredential]$Credential,
-        [switch]$TrustServerCertificate
+        [switch]$TrustServerCertificate,
+        [ValidateSet('Auto','Windows','Sql','EntraInteractive','EntraManagedIdentity','EntraServicePrincipal','EntraDefault')]
+        [string]$Authentication = 'Auto',
+        [string]$UserId
     )
     $ErrorActionPreference = 'Stop'
+    $null = Resolve-SsaSqlAuthentication -Authentication $Authentication -Credential $Credential -UserId $UserId
+    $connectionOptions = @{ Authentication = $Authentication; UserId = $UserId; Credential = $Credential; TrustServerCertificate = $TrustServerCertificate }
     $root = Resolve-SsaFileSystemPath $CollectionPath
     if (Test-Path -LiteralPath (Join-Path $root 'inventory.json')) { throw 'A collection already exists here. Choose a new path to preserve the original evidence.' }
     if ((Test-Path -LiteralPath $root) -and @(Get-ChildItem -LiteralPath $root -Force).Count) { throw 'The collection directory must be new or empty; existing files and their permissions will not be changed.' }
@@ -79,7 +84,7 @@ function New-SsaCollection {
     Set-SsaCollectionDirectoryAccess $directory
     Write-Warning 'The local collection contains sensitive definitions and job text. Do not share the evidence bundle without reviewing it.'
     $queries = Read-SsaJson (Join-Path $script:SsaModuleRoot 'Queries\queries.json')
-    $connection = New-SsaSqlConnection $SqlInstance 'master' $Credential -TrustServerCertificate:$TrustServerCertificate
+    $connection = New-SsaSqlConnection -SqlInstance $SqlInstance -Database 'master' @connectionOptions
     $evidence = New-Object 'System.Collections.Generic.List[object]'
     $definitions = New-Object 'System.Collections.Generic.List[object]'
     try {
@@ -92,7 +97,7 @@ function New-SsaCollection {
             $visible = $visibility.IsSysadmin -eq 1 -or $visibility.ViewDefinition -eq 1
             if ($kind -eq 'Principals') { $visible = $visibility.IsSysadmin -eq 1 -or $visibility.ViewLogins -eq 1 }
             if ($kind -eq 'Jobs') {
-                $msdb = New-SsaSqlConnection $SqlInstance 'msdb' $Credential -TrustServerCertificate:$TrustServerCertificate
+                $msdb = New-SsaSqlConnection -SqlInstance $SqlInstance -Database 'msdb' @connectionOptions
                 try {
                     $jobVisibility = @(Invoke-SsaQuery $msdb "SELECT CASE WHEN IS_SRVROLEMEMBER('sysadmin')=1 OR IS_ROLEMEMBER('db_owner')=1 OR IS_ROLEMEMBER('SQLAgentReaderRole')=1 OR IS_ROLEMEMBER('SQLAgentOperatorRole')=1 THEN 1 ELSE 0 END AS FullVisibility;")
                     $visible = $jobVisibility[0].FullVisibility -eq 1
@@ -104,7 +109,7 @@ function New-SsaCollection {
             Add-SsaEvidence $evidence $connection $kind '' $queries.$kind $visible
         }
         foreach ($database in $databases) {
-            $dbConnection = New-SsaSqlConnection $SqlInstance $database.Name $Credential -TrustServerCertificate:$TrustServerCertificate
+            $dbConnection = New-SsaSqlConnection -SqlInstance $SqlInstance -Database $database.Name @connectionOptions
             try {
                 $permissions = @(Invoke-SsaQuery $dbConnection "SELECT HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','VIEW DEFINITION') AS ViewDefinition;")
                 $visible = $permissions[0].ViewDefinition -eq 1

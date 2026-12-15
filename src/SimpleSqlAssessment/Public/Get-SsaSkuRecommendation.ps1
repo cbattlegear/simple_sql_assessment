@@ -41,7 +41,7 @@ function Get-SsaSkuRecommendation {
             if ($group.DiskProfile.Configurable -and $Region -and $Region -notin $group.DiskProfile.Regions) { $reason = "$diskType is outside the documented regional availability matrix for $Region." }
         }
         if (-not $group.Databases.Count) { $reason = 'No user databases are visible; obtain a complete database inventory before recommending a target.' }
-        if ($null -eq $cores -or $null -eq $memory) { $reason = 'No usable paired Windows/SQL observations are available; performance sizing is unavailable.' }
+        if ($null -eq $cores -or $null -eq $memory) { $reason = 'No usable SQL CPU/memory observations are available; performance sizing is unavailable.' }
         $dataGB = 0.0; $logGB = 0.0
         foreach ($db in $group.Databases) {
             if ($null -eq $db.DataMB -or $null -eq $db.LogMB) { $reason = 'Allocated storage evidence is incomplete.'; continue }
@@ -91,18 +91,22 @@ function Get-SsaSkuRecommendation {
         $roleDemand = $null
         if ($group.Target -eq 'SqlVm') {
             $hostCpu = Get-SsaDemand $samples 'HostCpuPercent' '' $Percentile
-            $requiredCores = [Math]::Max($requiredCores,[double]$hostCpu/100*$bundle.Source.LogicalProcessors*$factor)
+            if ($null -ne $hostCpu) { $requiredCores = [Math]::Max($requiredCores,$hostCpu/100*$bundle.Source.LogicalProcessors*$factor) }
             $requiredMemory += 4
             $hostMemory = Get-SsaDemand $samples 'HostUsedMemoryGB' '' $Percentile
             if ($null -ne $hostMemory) { $requiredMemory = [Math]::Max($requiredMemory,[double]$hostMemory*$factor) }
-            $iops = [Math]::Max($iops,[double](Get-SsaDemand $samples 'HostIops' '' $Percentile)*$factor)
-            $throughput = [Math]::Max($throughput,[double](Get-SsaDemand $samples 'HostThroughputMBps' '' $Percentile)*$factor*1.048576)
+            $hostIops = Get-SsaDemand $samples 'HostIops' '' $Percentile
+            $hostThroughput = Get-SsaDemand $samples 'HostThroughputMBps' '' $Percentile
+            if ($null -ne $hostIops) { $iops = [Math]::Max($iops,$hostIops*$factor) }
+            if ($null -ne $hostThroughput) { $throughput = [Math]::Max($throughput,$hostThroughput*$factor*1.048576) }
             $roleDemand = @{}
             $remoteIops = Get-SsaDemand $samples 'Iops' '' $Percentile -ExcludeTempdb
             $remoteThroughput = Get-SsaDemand $samples 'ThroughputMBps' '' $Percentile -ExcludeTempdb
             if ($null -eq $remoteIops -or $null -eq $remoteThroughput) { $reason = 'VM remote-storage I/O observations excluding tempdb are incomplete.' }
-            $remoteIops = [Math]::Max([double]$remoteIops*$factor, [double](Get-SsaDemand $samples 'HostIops' '' $Percentile)*$factor)
-            $remoteThroughput = [Math]::Max([double]$remoteThroughput*$factor*1.048576, [double](Get-SsaDemand $samples 'HostThroughputMBps' '' $Percentile)*$factor*1.048576)
+            $remoteIops = [double]$remoteIops*$factor
+            $remoteThroughput = [double]$remoteThroughput*$factor*1.048576
+            if ($null -ne $hostIops) { $remoteIops = [Math]::Max($remoteIops,$hostIops*$factor) }
+            if ($null -ne $hostThroughput) { $remoteThroughput = [Math]::Max($remoteThroughput,$hostThroughput*$factor*1.048576) }
             foreach ($role in @('Data','Log','Tempdb')) {
                 $opsMetric = $role+'Iops'; $rateMetric = $role+'ThroughputMBps'; $database = ''
                 if ($role -eq 'Tempdb') { $opsMetric = 'Iops'; $rateMetric = 'ThroughputMBps'; $database = 'tempdb' }
@@ -288,7 +292,8 @@ function Get-SsaSkuRecommendation {
             if ($choice.RegionUnverified) { $constraintNote += ' The chosen MI hardware or higher storage cap requires a supported region; specify -Region to enforce the published regional matrix. Regional capacity and quota still require deployment verification.' }
             if ($group.Target -eq 'ManagedInstance' -and $candidate.ServiceTier -eq 'GeneralPurpose') { $constraintNote += ' Classic GP per-file I/O performance and per-database log throughput still require layout-specific verification; aggregate I/O is not a validated per-file guarantee.' }
             if ($group.Target -eq 'SqlVm') {
-                $constraintNote += " Independently sized $diskType alternative; OS remains Premium SSD. Active cores govern CPU sizing and SQL licensing; base cores identify retained allocation. VM ties prefer newer generations then catalog ID, not lowest price. Disk layouts minimize provisioned capacity then attachment count, not global cost. Use a Generation 2 NVMe-compatible Windows/SQL image, NVMe remote controller and compatible sector size. Remote limits use this disk type's sustained VM envelope, never burst/caching. SQL tempdb I/O is excluded when local; total host I/O remains a conservative floor. OS disk I/O, local writes, regional capacity, zone, quota and image eligibility remain unverified."
+                $constraintNote += " Independently sized $diskType alternative; OS remains Premium SSD. Active cores govern CPU sizing and SQL licensing; base cores identify retained allocation. VM ties prefer newer generations then catalog ID, not lowest price. Disk layouts minimize provisioned capacity then attachment count, not global cost. Use a Generation 2 NVMe-compatible Windows/SQL image, NVMe remote controller and compatible sector size. Remote limits use this disk type's sustained VM envelope, never burst/caching. SQL tempdb I/O is excluded when local; historical host I/O, if present, remains a conservative floor. OS disk I/O, local writes, regional capacity, zone, quota and image eligibility remain unverified."
+                if ($null -eq $hostCpu -or $null -eq $hostIops -or $null -eq $hostThroughput) { $constraintNote += ' SQL DMV observations size the SQL workload, not all co-located services. Host-wide CPU, non-SQL disk traffic and disk queues are not measured; assess those services separately. Missing host metrics are not zero.' }
                 if ($candidate.Hardware -eq 'Ebdsv5') { $constraintNote += ' Ebdsv5 uses the selected NVMe storage envelope, not the lower SCSI profile; E112ibds_v5 is NVMe-only.' }
                 if ($diskType -ne 'PremiumSSD') { $constraintNote += ' Premium SSD v2 and Ultra are data disks only, LRS, no host caching; verify subscription resource-SKU and zone eligibility. Ultra requires VM Ultra compatibility enabled. Neither public prices nor the regional matrix prove deployability.' }
                 if ($diskType -eq 'UltraSSD') { $constraintNote += ' Ultra pricing documentation conflicts on capacity rounding: this estimate conservatively rounds billed capacity to the published disk-size offers; provisioned capacity remains in 1-GiB increments. Confirm actual billing before purchase.' }

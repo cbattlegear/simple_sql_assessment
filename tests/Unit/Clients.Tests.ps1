@@ -45,11 +45,13 @@ Describe 'Read-only inbound client snapshots' {
         $snapshot.Status | Should -Be Collected
         $snapshot.Rows.Count | Should -Be 0
         Should -Invoke Invoke-SsaQuery -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter {
-            $Query -like "*'$Permission'*AS CanViewClients;" -and $TimeoutSeconds -eq 5
+            $Query -eq "SELECT HAS_PERMS_BY_NAME(NULL,NULL,'$Permission') AS CanViewClients;" -and $TimeoutSeconds -eq 5
         }
     }
-    It 'does not present self-only DMV visibility as a complete empty inventory' {
-        Mock Invoke-SsaQuery -ModuleName SimpleSqlAssessment { [pscustomobject]@{ CanViewClients = 0 } }
+    It 'does not present self-only or invalid permission checks as a complete empty inventory (<PermissionValue>)' -ForEach @(
+        @{ PermissionValue = 0 }, @{ PermissionValue = $null }
+    ) {
+        Mock Invoke-SsaQuery -ModuleName SimpleSqlAssessment { [pscustomobject]@{ CanViewClients = $PermissionValue } }
         $snapshot = & $script:module { Get-SsaClientSnapshot $null 16 }
         $snapshot.Status | Should -Be Unavailable
         $snapshot.Error | Should -Match 'VIEW SERVER PERFORMANCE STATE'
@@ -257,14 +259,13 @@ Describe 'Optional client queries in real capture assembly' {
         $source = $bundle.Source
         $source | Add-Member NoteProperty PhysicalMemoryGB 16
         $fixture = New-TestRawSample
-        $fixture.Windows | Add-Member NoteProperty AvailableMemoryGB 8
+        $resources = New-TestSqlResource
         Mock Get-SsaSource -ModuleName SimpleSqlAssessment { $source }
-        Mock Get-SsaWindowsSample -ModuleName SimpleSqlAssessment { $fixture.Windows }
         Mock Invoke-SsaQuery -ModuleName SimpleSqlAssessment {
             param($Query)
             if ($Query -like '*sys.dm_io_virtual_file_stats*') { $fixture.Files }
-            elseif ($Query -like '*Total Server Memory*') { [pscustomobject]@{ MemoryKB = 1048576 } }
-            elseif ($Query -like '*AS StartTime*') { [pscustomobject]@{ StartTime = 'stable' } }
+            elseif ($Query -like '*Total Server Memory*') { [pscustomobject]@{ MemoryKB = 1048576; CounterType = 65792 } }
+            elseif ($Query -like '*sys.dm_os_sys_info*') { $resources }
             elseif ($Query -like '*AS CanViewClients;') { [pscustomobject]@{ CanViewClients = 1 } }
             elseif ($Query -like '*sys.dm_exec_sessions*') { throw 'Optional client query failed.' }
         }

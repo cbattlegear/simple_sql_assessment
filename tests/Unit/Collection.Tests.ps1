@@ -4,6 +4,23 @@ BeforeAll {
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'TestHelpers.ps1')
     $script:module = Get-Module SimpleSqlAssessment
 }
+Describe 'Server permission visibility queries' {
+    It 'uses the current-server NULL securable and class for all server permission checks' {
+        Mock Invoke-SsaQuery -ModuleName SimpleSqlAssessment {
+            [pscustomobject]@{IsSysadmin=0;ViewDefinition=1;ViewDatabases=1;ViewLogins=1}
+        }
+        $visibility = & $script:module { Get-SsaServerVisibility $null }
+        $visibility.IsSysadmin | Should -Be 0
+        $visibility.ViewDefinition | Should -Be 1
+        $visibility.ViewDatabases | Should -Be 1
+        $visibility.ViewLogins | Should -Be 1
+        Should -Invoke Invoke-SsaQuery -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter {
+            $Query.Contains("HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION')") -and
+            $Query.Contains("HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE')") -and
+            $Query.Contains("HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY LOGIN')")
+        }
+    }
+}
 Describe 'Read-only source collection and version gates' {
     BeforeEach {
         $script:collection = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
@@ -58,6 +75,31 @@ Describe 'Read-only source collection and version gates' {
         $bundle.ClientSnapshot.Status | Should -Be Collected
         $saved = Get-Content -Raw (Join-Path $script:collection 'inventory.json') | ConvertFrom-Json
         $saved.ClientSnapshot.Rows[0].HostName | Should -Be APP01
+    }
+    It 'uses <Authentication> for master, msdb, and every user database without saving authentication inputs' -ForEach @(
+        @{Authentication='EntraInteractive'}, @{Authentication='EntraManagedIdentity'},
+        @{Authentication='EntraServicePrincipal'}, @{Authentication='EntraDefault'}
+    ) {
+        $options = @{ Authentication = $Authentication; UserId = 'fixture-identity-hint'; Credential = $null }
+        if ($Authentication -eq 'EntraServicePrincipal') {
+            $options.UserId = ''
+            $secret = New-Object Security.SecureString; $secret.AppendChar('x')
+            $options.Credential = New-Object Management.Automation.PSCredential('fixture-client-id', $secret)
+        }
+        $null = New-SsaCollection -SqlInstance fixture -CollectionPath $script:collection @options
+        Should -Invoke New-SsaSqlConnection -ModuleName SimpleSqlAssessment -Times 3 -Exactly -ParameterFilter {
+            $Authentication -eq $options.Authentication -and
+            $UserId -eq $options.UserId -and $Credential -eq $options.Credential -and
+            $Database -in @('master','msdb','App')
+        }
+        foreach ($file in @('inventory.json','manifest.json')) {
+            (Get-Content -LiteralPath (Join-Path $script:collection $file) -Raw) | Should -Not -Match 'fixture-identity-hint|fixture-client-id|Authentication|Password|AccessToken'
+        }
+    }
+    It 'rejects invalid authentication before creating a collection directory' {
+        { New-SsaCollection -SqlInstance fixture -CollectionPath $script:collection -Authentication EntraServicePrincipal } | Should -Throw '*requires -Credential*'
+        Test-Path -LiteralPath $script:collection | Should -BeFalse
+        Should -Invoke New-SsaSqlConnection -ModuleName SimpleSqlAssessment -Times 0 -Exactly
     }
     It 'restricts evidence access without Set-Acl or audit/owner privilege requirements' {
         Mock Set-Acl -ModuleName SimpleSqlAssessment { throw "The process does not possess the 'SeSecurityPrivilege' privilege." }

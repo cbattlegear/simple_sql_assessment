@@ -283,8 +283,9 @@ function Invoke-SsaVmRules {
         $status = 'Pass'; $message = 'No issue detected within the explicitly scoped VM rule.'
         switch ($rule.RuleId) {
             VmEngineVersion {
-                if ($major -lt $Bundle.Source.VersionMajor -or -not $supported) { $status = 'Finding'; $message = 'Engine downgrade or an uncataloged target version is not supported.' }
-                elseif ($major -gt $Bundle.Source.VersionMajor) { $status = 'NeedsReview'; $message = 'Upgrade requested: validate the documented direct upgrade path, breaking changes, and application regression tests. This module does not claim exhaustive Upgrade Advisor coverage.' }
+                if ($major -lt $Bundle.Source.VersionMajor) { $status = 'Finding'; $message = 'A lower engine version was explicitly selected. Preserve the source version on the VM or validate an alternative migration method; restoring a newer-version backup to an older engine is not supported.' }
+                elseif ($major -gt $Bundle.Source.VersionMajor) { $status = 'Finding'; $message = 'An engine upgrade was explicitly selected. Validate the upgrade path and application behavior, or preserve the source version on the VM.' }
+                elseif (-not $supported) { $status = 'Finding'; $message = 'The selected engine version is outside the sizing catalog. Validate its deployment and support requirements; this is not an Azure VM feature restriction.' }
             }
             VmCompatibilityLevel {
                 $minimum = 100; if ($major -eq 11) { $minimum = 90 }
@@ -294,17 +295,20 @@ function Invoke-SsaVmRules {
                 foreach ($db in $Bundle.Databases) {
                     if (-not (Test-SsaEvidenceComplete $Bundle 'SkuFeatures' $db.Name)) { $status = 'NeedsReview'; $message = 'Edition-dependent feature evidence is incomplete.' }
                     $features = @(Get-SsaEvidenceRows $Bundle 'SkuFeatures' $db.Name)
-                    if ($features.Count -and $TargetSqlEdition -notmatch 'Enterprise|Developer') { $status = 'NeedsReview'; $message = 'Persisted features require version-specific edition validation; no automatic downgrade is assumed.' }
+                    if ($features.Count -and $TargetSqlEdition -notmatch 'Enterprise|Developer' -and $status -ne 'NeedsReview') {
+                        $status = 'Finding'
+                        $message = 'Validate persisted feature support for the selected version and edition, or preserve the source edition on the VM.'
+                    }
                 }
             }
             VmInstanceDependencies {
                 $count = 0
                 foreach ($kind in @('Jobs','Principals','LinkedServers','Credentials','Triggers','Providers')) { $count += @(Get-SsaEvidenceRows $Bundle $kind '').Count; if (-not (Test-SsaEvidenceComplete $Bundle $kind '')) { $status = 'NeedsReview' } }
-                if ($count) { $status = 'NeedsReview' }
+                if ($count -and $status -ne 'NeedsReview') { $status = 'Finding'; $message = 'Migrate and validate instance jobs, logins, linked servers, credentials, triggers, and providers on the VM.' }
                 if ($status -eq 'NeedsReview') { $message = 'Instance objects must be migrated/validated separately; incomplete inventories cannot establish absence.' }
             }
-            VmExternalDependencies { $status = 'NeedsReview'; $message = 'Validate external files, providers, shares, identities, services, and OS dependencies on the proposed VM.' }
-            VmMigrationPrerequisites { $status = 'NeedsReview'; $message = 'Migration method, backup chain, encryption keys, target networking, and restore prerequisites require operator validation.' }
+            VmExternalDependencies { $status = 'Finding'; $message = 'Rebuild required external files, providers, shares, identities, services, and OS dependencies on the VM.' }
+            VmMigrationPrerequisites { $status = 'Finding'; $message = 'Plan the migration method, backup chain, encryption keys, target networking, and restore prerequisites.' }
         }
         $evaluations.Add([pscustomobject]@{ Target = 'SqlVm'; RuleId = $rule.RuleId; Database = ''; Status = $status; Category = $rule.Category; Message = $message; SourceUrl = $rule.SourceUrl })
         if ($status -eq 'Finding') {

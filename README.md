@@ -7,7 +7,7 @@ for application regression testing or a migration readiness sign-off.
 
 - Covers all **30 SQL Database and 34 Managed Instance published rule mappings**
   with executable detectors, evidence limitations, and a separate six-check VM pack.
-- Captures Windows counters and SQL observations for **seven usable days by default**.
+- Captures performance through **SQL DMVs only**, for **seven usable days by default**.
   Capture is optional, durable, and resumable; outages extend the observation window.
 - Produces constrained, provisional SKU options and itemized PAYG/Azure Hybrid
   Benefit estimates using the unauthenticated Azure Retail Prices API.
@@ -16,9 +16,10 @@ for application regression testing or a migration readiness sign-off.
 - Reports **observed inbound clients**: SQL-observed IPs, reported host/application
   names, logins, database contexts, and sampled connection concurrency.
 
-**Pilot boundary:** no real SQL Server source was available during initial
-implementation. Live SQL collection and sustained seven-day operation still need
-validation in your environment. An opt-in integration check is provided.
+**Pilot boundary:** short live SQL-authenticated captures are smoke checks, not
+proof of sustained seven-day operation or representative production demand.
+Validate capture reliability and target workload behavior in your environment.
+An opt-in integration check is provided.
 
 ## Requirements and installation
 
@@ -62,7 +63,7 @@ $result = Invoke-SsaAssessment `
     -OutputPath 'C:\Assessments\Server01' `
     -Region eastus
 
-# Compatibility only: no Windows counters or performance-based prices.
+# Compatibility only: no performance capture or performance-based prices.
 $result = Invoke-SsaAssessment `
     -SqlInstance 'SERVER\INSTANCE' `
     -OutputPath 'C:\Assessments\Server01-static' `
@@ -73,6 +74,76 @@ Windows integrated SQL authentication is the default. For SQL authentication,
 pass a `PSCredential` created with `Get-Credential`; do not put passwords in
 scripts. SQL connections are encrypted and validate the server certificate.
 `-TrustServerCertificate` is an explicit opt-out, not the default.
+
+### Microsoft Entra authentication
+
+Pass `-Authentication` to any SQL-connected command: `Invoke-SsaAssessment`,
+`New-SsaCollection`, `Test-SsaPrerequisite`, `Start-SsaPerformanceCapture`, or
+`Resume-SsaPerformanceCapture`.
+
+| Authentication | Identity inputs |
+| --- | --- |
+| `Auto` (default) | Windows integrated without `-Credential`; SQL authentication with it. Never guesses Entra. |
+| `Windows` | Current Windows identity; no `-Credential` or `-UserId`. |
+| `Sql` | SQL login and password in `-Credential`. |
+| `EntraInteractive` | Interactive sign-in with MFA; optional `-UserId` sign-in hint. No `-Credential`. |
+| `EntraManagedIdentity` | Collector host's system-assigned identity, or `-UserId` with a user-assigned identity's **client ID**. No `-Credential`. |
+| `EntraServicePrincipal` | `-Credential` containing the application **client ID** as username and its client secret as password. |
+| `EntraDefault` | Pinned SqlClient's default Azure credential chain, such as an existing Azure CLI/developer sign-in or host identity; optional `-UserId` for a user-assigned managed identity client ID. No `-Credential` or new interactive prompt. |
+
+```powershell
+# Interactive sign-in; supports MFA. Add -UserId only to suggest an account.
+$result = Invoke-SsaAssessment -SqlInstance 'SERVER\INSTANCE' `
+    -Authentication EntraInteractive -OutputPath 'C:\Assessments\Server01-entra' `
+    -Region eastus -Duration '00:15:00'
+
+# Unattended capture from an Azure host with a managed identity assigned.
+Start-SsaPerformanceCapture -CollectionPath 'C:\Assessments\Server01\collection' `
+    -Authentication EntraManagedIdentity
+
+# Enter the client secret at the prompt, not in source or the connection string.
+$application = Get-Credential -UserName '<application-client-id>' `
+    -Message 'Enter the service principal client secret as the password'
+Test-SsaPrerequisite -SqlInstance 'SERVER\INSTANCE' `
+    -Authentication EntraServicePrincipal -Credential $application
+
+# Uses a credential already available on this collector machine.
+Test-SsaPrerequisite -SqlInstance 'SERVER\INSTANCE' -Authentication EntraDefault
+```
+
+The source must already support and be configured for Entra authentication
+(SQL Server 2022+ for SQL Server sources). Its Entra identity needs access to
+`master`, `msdb`, and each assessed user database, plus the same read-only
+permissions as other authentication methods. This does not enable Entra on the
+server, grant permissions, or add Azure SQL/Fabric endpoints as supported
+assessment sources. A Copilot/Microsoft account connection is not required by
+the module; sign-in happens through SqlClient when you run a SQL-connected command.
+
+All four Entra modes use the providers bundled with pinned `SqlServer` 22.4.5.1;
+no dependency change or caller-managed access token is required. Entra connections
+allow 120 seconds for connection/authentication; Windows and SQL retain 15 seconds.
+Invalid credential/mode combinations fail instead of falling back to another identity.
+See [authentication and recovery](docs/operations.md#authentication-and-long-captures)
+for unattended operation and resume behavior.
+
+### Capture duration
+
+Performance capture uses that same SQL connection and authentication. No Windows
+performance-counter, remote registry, WMI, or RPC access to the SQL host is needed.
+The SQL login needs the DMV permissions described in [operations](docs/operations.md).
+For a shorter capture, set `-Duration`; it accepts PowerShell's TimeSpan format
+`[days.]hours:minutes:seconds`:
+
+```powershell
+$result = Invoke-SsaAssessment -SqlInstance 'SERVER\INSTANCE' `
+    -Credential $credential -OutputPath 'C:\Assessments\Server01-short' `
+    -Region eastus -Duration '00:15:00'  # 15 usable minutes
+
+# Other durations: '02:00:00' = two hours; '1.02:30:00' = one day, 2h30m.
+```
+
+Short captures observe existing workload; they do not generate a stress test or
+establish that production peaks were covered.
 
 AHB is opt-in, based on your entitlement:
 
@@ -111,7 +182,8 @@ $result = Invoke-SsaAssessment `
     -OutputPath 'C:\Assessments\Server01' -Region eastus -Offline
 ```
 
-Resume never restores stored credentials: provide `-Credential` again if needed.
+Resume never restores authentication settings or stored credentials: supply the
+same `-Authentication`, optional `-UserId`, and `-Credential` again if needed.
 It retains the original duration and interval and rebaselines after downtime.
 An offline run with no usable cache still produces a report with unavailable
 prices, not invented totals. See [recovery and security](docs/operations.md).
@@ -119,10 +191,29 @@ prices, not invented totals. See [recovery and security](docs/operations.md).
 ## Output
 
 Open `assessment.html` directly in a browser. No server, CDN, installed reporting
-tool, or network access is needed to view it. The report includes target
-comparison, inventory, findings and coverage filters, performance/gap charts,
-SKU constraints, itemized prices, and provenance. External documentation links
-are followed only when you choose them.
+tool, or network access is needed to view it. The default view focuses on target
+readiness, grouped migration blockers, outstanding reviews, and one sized option
+per database or instance with its matching monthly cost. Repeated advisory
+findings are grouped under **Warnings and migration planning**.
+The target comparisons are ordered by readiness, then lowest complete total PAYG
+cost, with unpriced options last within each readiness group. SQL Database appears
+as one combined monthly total; expand its database breakdown for each database's
+individual SKU, resources, and price. CPU and storage remain per database, not a
+shared pool. A missing complete database quote leaves the combined total unavailable.
+
+**Technical details and complete evidence** contains inventory, client dependencies,
+filterable findings and rule coverage, performance/gap charts, all SKU alternatives,
+itemized prices, and provenance. Links open the relevant evidence section.
+Printing keeps the compact migration view; JSON and CSV retain the complete data.
+External documentation links are followed only when you choose them.
+
+Displayed options prefer complete PAYG quotes and the existing VM disk latency
+suggestion; otherwise they use the lowest complete PAYG quote, or the smallest
+sized option if no complete price is available. The overview totals these shown
+configurations, not a mixture of independently selected PAYG and AHB SKUs.
+Any missing complete quote makes the target total unavailable. The raw target-summary
+export still retains the independently calculated lowest complete totals per scenario.
+Sizing and cost do not override compatibility or establish a preferred migration target.
 
 ```text
 Server01\
@@ -163,7 +254,7 @@ local/remote/unknown location, authentication/encryption evidence, observed
 current databases, first/last observed UTC times, sightings, and peak sampled
 concurrent sessions. The same rows appear in `csv\client-dependencies.csv`.
 Local and unidentified clients are retained and can be filtered in the HTML.
-Static-only assessments do not require Windows counters.
+Both static and performance collection use SQL access only.
 
 **This is sampled evidence, not a complete connection history or application
 dependency map.** Brief connections, infrequent jobs, and collection outages can
@@ -175,7 +266,7 @@ sessions are included, and sampled concurrency is not the true peak.
 Missing permissions/query failures show explicit client coverage gaps without
 blocking sizing. Old bundles remain readable but show `NotCollected` rather
 than an invented empty inventory. To gather this evidence for an old assessment,
-start a new collection or resume an incomplete capture with the updated module.
+start a new collection or resume an incomplete SQL DMV capture.
 Previously saved observations cannot reconstruct past clients. See the
 [permissions and collection details](docs/operations.md).
 
@@ -188,10 +279,10 @@ contain embedded secrets. Review and protect artifacts before sharing.
 
 | Command | Purpose |
 | --- | --- |
-| `Test-SsaPrerequisite` | Check runtime, SQL libraries, source, and optional counters |
+| `Test-SsaPrerequisite` | Check runtime, SQL libraries, source, and SQL performance DMVs |
 | `Get-SsaAssessmentRule` | Inspect published mappings and the separately scoped VM rules |
 | `New-SsaCollection` | Create a read-only, local static evidence bundle |
-| `Start-SsaPerformanceCapture` | Start durable Windows/SQL capture |
+| `Start-SsaPerformanceCapture` | Start durable SQL DMV capture |
 | `Resume-SsaPerformanceCapture` | Validate and resume an existing capture |
 | `Invoke-SsaAssessment` | Collect or reassess; size, price, and export all targets |
 | `Get-SsaSkuRecommendation` | Calculate provisional options from a captured bundle |

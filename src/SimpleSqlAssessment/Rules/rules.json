@@ -59,9 +59,9 @@
     {"Id":"XpCmdshell","Targets":["SqlDatabase","ManagedInstance"],"Scope":"Database","Category":"Issue","Evidence":["Definitions"],"Detector":"XpCmdshell","Remediation":"Move operating-system command execution outside the database."}
   ],
   "VmRules": [
-    {"Id":"VmEngineVersion","Category":"Issue","Remediation":"Choose a supported equal or newer engine and validate the documented upgrade path."},
-    {"Id":"VmCompatibilityLevel","Category":"Issue","Remediation":"Select an engine supporting each database compatibility level or test a compatibility upgrade."},
-    {"Id":"VmEditionFeatures","Category":"Issue","Remediation":"Preserve required edition features and validate any edition change."},
+    {"Id":"VmEngineVersion","Category":"Warning","Remediation":"Preserve the source engine version on the VM unless intentionally upgrading; validate any requested version change."},
+    {"Id":"VmCompatibilityLevel","Category":"Warning","Remediation":"Preserve source compatibility levels on the matching engine, or validate changes for the selected target version."},
+    {"Id":"VmEditionFeatures","Category":"Warning","Remediation":"Preserve the source edition on the VM and validate any intentional edition change."},
     {"Id":"VmInstanceDependencies","Category":"Warning","Remediation":"Migrate and validate jobs, logins, linked servers, credentials, triggers, and providers separately."},
     {"Id":"VmExternalDependencies","Category":"Warning","Remediation":"Inventory and rebuild external paths, drivers, shares, identities, and integrations on the VM."},
     {"Id":"VmMigrationPrerequisites","Category":"Warning","Remediation":"Validate backup/restore or the selected migration method, encryption keys, networking, and operational prerequisites."}

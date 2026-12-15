@@ -4,7 +4,7 @@ function Get-SsaClientSnapshot {
     $permission = 'VIEW SERVER STATE'
     if ($VersionMajor -ge 16) { $permission = 'VIEW SERVER PERFORMANCE STATE' }
     try {
-        $visibility = @(Invoke-SsaQuery $Connection "SELECT HAS_PERMS_BY_NAME(NULL,'SERVER','$permission') AS CanViewClients;" -TimeoutSeconds 5)
+        $visibility = @(Invoke-SsaQuery $Connection "SELECT HAS_PERMS_BY_NAME(NULL,NULL,'$permission') AS CanViewClients;" -TimeoutSeconds 5)
         if ($visibility.Count -ne 1 -or (Get-SsaValue $visibility[0] 'CanViewClients') -ne 1) {
             $snapshot.Error = "Client inventory requires $permission for server-wide visibility; no complete snapshot was collected."
         } else {

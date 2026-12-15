@@ -60,6 +60,14 @@ Describe 'Sizing and workflow integration' {
         $result.Targets.Count | Should -Be 3
         $result.Recommendations.Count | Should -Be 3
         $result.Performance.UsableSeconds | Should -Be 60
+        $result.Performance.PerformanceSource | Should -Be SqlDmv
+        $result.Performance.MissingMetrics | Should -Contain HostCpuPercent
+        $export = Get-Content -Raw (Join-Path $output 'assessment.json') | ConvertFrom-Json
+        $export.Performance.MissingMetrics | Should -Contain HostIops
+        $export.Performance.StorageAssessment.SqlVolumeQueueLength | Should -BeNullOrEmpty
+        $performanceCsv = @(Import-Csv -LiteralPath (Join-Path $output 'csv\performance-summary.csv'))
+        @($performanceCsv | Where-Object Metric -EQ HostCpuPercent).Count | Should -Be 0
+        (Get-Content -Raw (Join-Path $output 'assessment.html')) | Should -Match 'Performance source'
         Test-Path (Join-Path $output 'assessment.html') | Should -BeTrue
         Test-Path (Join-Path $output 'csv\findings.csv') | Should -BeTrue
         @($result.PSObject.Properties.Name | Where-Object { $_ -eq 'Definitions' }).Count | Should -Be 0
@@ -71,6 +79,11 @@ Describe 'Sizing and workflow integration' {
         $result = Invoke-SsaAssessment -CollectionPath $script:collection -OutputPath $output -Region eastus -Offline -SkipPerformance
         $result.Performance.State | Should -Be 'Skipped'
         $result.Recommendations.Count | Should -Be 0
+        $vm = @($result.Targets | Where-Object Target -EQ SqlVm)[0]
+        $vm.Compatibility | Should -Be ReadyWithWarnings
+        $vm.BlockerCount | Should -Be 0
+        $vm.ReviewCount | Should -Be 0
+        $vm.WarningCount | Should -BeGreaterThan 0
         Should -Invoke Get-SsaPriceEstimate -ModuleName SimpleSqlAssessment -Times 0 -Exactly
         Should -Invoke New-SsaSqlConnection -ModuleName SimpleSqlAssessment -Times 0 -Exactly
     }
@@ -92,6 +105,7 @@ Describe 'Sizing and workflow integration' {
         @($result.Findings | Where-Object RuleId -EQ AgentJobs).Count | Should -Be 1
         @($result.Findings | Where-Object RuleId -EQ TransactSqlJob).Count | Should -Be 1
         @($result.Findings | Where-Object Category -NE Warning).Count | Should -Be 0
+        @($result.Targets | Where-Object Target -EQ SqlVm)[0].Compatibility | Should -Be ReadyWithWarnings
         $json = Get-Content -LiteralPath (Join-Path $output 'assessment.json') -Raw | ConvertFrom-Json
         @($json.Targets | Where-Object BlockerCount -NE 0).Count | Should -Be 0
         $csv = @(Import-Csv -LiteralPath (Join-Path $output 'csv\findings.csv'))
@@ -141,6 +155,32 @@ Describe 'Sizing and workflow integration' {
         Mock New-SsaCollection -ModuleName SimpleSqlAssessment { $bundle }
         $null = Invoke-SsaAssessment -SqlInstance fixture -OutputPath (Join-Path $TestDrive 'trusted-live') -Region eastus -SkipPerformance -TrustServerCertificate
         Should -Invoke New-SsaCollection -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter { $TrustServerCertificate }
+    }
+    It 'forwards <Authentication> to both live collection and capture without exporting identity inputs' -ForEach @(
+        @{Authentication='EntraInteractive'}, @{Authentication='EntraManagedIdentity'},
+        @{Authentication='EntraServicePrincipal'}, @{Authentication='EntraDefault'}
+    ) {
+        $output = Join-Path $TestDrive ('entra-' + $Authentication)
+        $bundle = Save-ObservedBundle (Join-Path $output 'collection')
+        Mock New-SsaCollection -ModuleName SimpleSqlAssessment { $bundle }
+        Mock Start-SsaPerformanceCapture -ModuleName SimpleSqlAssessment {}
+        $options = @{ Authentication = $Authentication; UserId = 'fixture-identity-hint'; Credential = $null }
+        if ($Authentication -eq 'EntraServicePrincipal') {
+            $options.UserId = ''
+            $secret = New-Object Security.SecureString; $secret.AppendChar('x')
+            $options.Credential = New-Object Management.Automation.PSCredential('fixture-client-id', $secret)
+        }
+        $result = Invoke-SsaAssessment -SqlInstance fixture -OutputPath $output -Region eastus @options
+        $result.Performance.State | Should -Be Completed
+        Should -Invoke New-SsaCollection -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter {
+            $Authentication -eq $options.Authentication -and $UserId -eq $options.UserId -and $Credential -eq $options.Credential
+        }
+        Should -Invoke Start-SsaPerformanceCapture -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter {
+            $Authentication -eq $options.Authentication -and $UserId -eq $options.UserId -and $Credential -eq $options.Credential
+        }
+        foreach ($file in @('assessment.html','assessment.json')) {
+            (Get-Content -LiteralPath (Join-Path $output $file) -Raw) | Should -Not -Match 'fixture-identity-hint|fixture-client-id'
+        }
     }
     It 'passes the assessment region into MI hardware and storage eligibility checks' {
         $null = Save-ObservedBundle $script:collection

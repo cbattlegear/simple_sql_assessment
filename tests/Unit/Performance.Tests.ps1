@@ -4,90 +4,108 @@ BeforeAll {
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'TestHelpers.ps1')
     $script:module = Get-Module SimpleSqlAssessment
 }
-Describe 'Windows performance-counter path matching' {
+Describe 'SQL DMV performance collection' {
     BeforeEach {
-        & $script:module { $script:SsaCounterMaps = @{} }
-        $names = @{}
-        foreach ($name in @('Processor','% Processor Time','Memory','Available MBytes','Process','ID Process','Working Set - Private','LogicalDisk','Disk Reads/sec','Disk Writes/sec','Disk Read Bytes/sec','Disk Write Bytes/sec','Free Megabytes','Avg. Disk Queue Length')) {
-            $names[$name] = $name
+        $bundle = New-TestBundle
+        $fixture = New-TestRawSample
+        $resources = New-TestSqlResource
+        $memory = [pscustomobject]@{ MemoryKB = 1048576L; CounterType = 65792 }
+        Mock Get-SsaSource -ModuleName SimpleSqlAssessment { $bundle.Source }
+        Mock Get-Counter -ModuleName SimpleSqlAssessment { throw 'Windows counters must never be called.' }
+        Mock Get-SsaClientSnapshot -ModuleName SimpleSqlAssessment { [pscustomobject]@{Status='Collected';Rows=@()} }
+        Mock Invoke-SsaQuery -ModuleName SimpleSqlAssessment {
+            param($Query)
+            if ($Query -like '*sys.dm_io_virtual_file_stats*') { $fixture.Files }
+            elseif ($Query -like '*sys.dm_os_performance_counters*') { $memory }
+            elseif ($Query -like '*sys.dm_os_sys_info*') { $resources }
+            elseif ($Query -like '*FROM sys.databases*') { $bundle.Databases }
+            else { throw "Unexpected query: $Query" }
         }
-        $rows = @(
-            @{ Object='Processor'; Instance='_Total'; Counter='% Processor Time'; Value=25 },
-            @{ Object='Memory'; Instance=''; Counter='Available MBytes'; Value=7155 },
-            @{ Object='Process'; Instance='sqlservr'; Counter='ID Process'; Value=100 },
-            @{ Object='Process'; Instance='sqlservr'; Counter='% Processor Time'; Value=900 },
-            @{ Object='Process'; Instance='sqlservr'; Counter='Working Set - Private'; Value=8GB },
-            @{ Object='Process'; Instance='sqlservr#1'; Counter='ID Process'; Value=200 },
-            @{ Object='Process'; Instance='sqlservr#1'; Counter='% Processor Time'; Value=40 },
-            @{ Object='Process'; Instance='sqlservr#1'; Counter='Working Set - Private'; Value=2GB },
-            @{ Object='LogicalDisk'; Instance='_Total'; Counter='Disk Reads/sec'; Value=3 },
-            @{ Object='LogicalDisk'; Instance='_Total'; Counter='Disk Writes/sec'; Value=12 },
-            @{ Object='LogicalDisk'; Instance='_Total'; Counter='Disk Read Bytes/sec'; Value=1MB },
-            @{ Object='LogicalDisk'; Instance='_Total'; Counter='Disk Write Bytes/sec'; Value=2MB },
-            @{ Object='LogicalDisk'; Instance='_Total'; Counter='Avg. Disk Queue Length'; Value=99 },
-            @{ Object='LogicalDisk'; Instance='C:'; Counter='Disk Reads/sec'; Value=3 },
-            @{ Object='LogicalDisk'; Instance='C:'; Counter='Disk Writes/sec'; Value=12 },
-            @{ Object='LogicalDisk'; Instance='C:'; Counter='Disk Read Bytes/sec'; Value=1MB },
-            @{ Object='LogicalDisk'; Instance='C:'; Counter='Disk Write Bytes/sec'; Value=2MB },
-            @{ Object='LogicalDisk'; Instance='C:'; Counter='Avg. Disk Queue Length'; Value=2.5 },
-            @{ Object='LogicalDisk'; Instance='C:'; Counter='Free Megabytes'; Value=10240 }
-        )
-        $counterSet = [pscustomobject]@{ CounterSamples = @($rows | ForEach-Object {
-            $instance = ''; if ($_.Instance) { $instance = '('+$_.Instance+')' }
-            [pscustomobject]@{
-                Path = '\\fixture\'+$_.Object+$instance+'\'+$_.Counter
-                InstanceName = $(if ($_.Instance -eq 'sqlservr#1') { 'sqlservr' } else { $_.Instance })
-                CookedValue = [double]$_.Value; Status = 0
-            }
-        }) }
-        Mock Get-SsaCounterMap -ModuleName SimpleSqlAssessment { $names }
-        Mock Get-Counter -ModuleName SimpleSqlAssessment { $counterSet }
     }
-    It 'recognizes <Casing> paths and preserves host totals, queues, free space and SQL PID selection' -ForEach @(
-        @{ Casing='Original' }, @{ Casing='Lowercase' }, @{ Casing='Uppercase' }
-    ) {
-        foreach ($counter in $counterSet.CounterSamples) {
-            if ($Casing -eq 'Lowercase') { $counter.Path = $counter.Path.ToLowerInvariant() }
-            if ($Casing -eq 'Uppercase') { $counter.Path = $counter.Path.ToUpperInvariant() }
-        }
-        $sample = & $script:module { Get-SsaWindowsSample -ComputerName fixture -SqlProcessId 200 -LogicalProcessors 4 }
-        $sample.AvailableMemoryGB | Should -Be (7155.0/1024)
-        $sample.HostIops | Should -Be 15
-        $sample.HostThroughputMBps | Should -Be 3
-        $sample.CpuPercent | Should -Be 10
-        $sample.WorkingSetGB | Should -Be 2
-        $sample.DiskPressure.Count | Should -Be 1
-        $sample.DiskPressure[0].AvgQueueLength | Should -Be 2.5
+    It 'collects CPU, memory, file I/O and deduplicated volume space only through SQL' {
+        $sample = & $script:module { param($b) Get-SsaRawSample $null $b } $bundle
+        $sample.PerformanceSource | Should -Be SqlDmv
+        $sample.SqlCpu.KernelTimeMs | Should -Be 100000
+        $sample.SqlCpu.UserTimeMs | Should -Be 200000
+        $sample.SqlCpu.LogicalProcessors | Should -Be 4
+        $sample.MemoryGB | Should -Be 1
+        $sample.HostUsedMemoryGB | Should -Be 8
+        $sample.AvailableMemoryGB | Should -Be 8
+        $sample.PSObject.Properties.Name | Should -Not -Contain Windows
         $sample.Volumes.Count | Should -Be 1
+        $sample.Volumes[0].TotalGB | Should -Be 100
         $sample.Volumes[0].FreeGB | Should -Be 10
+        Should -Invoke Get-Counter -ModuleName SimpleSqlAssessment -Times 0 -Exactly
+        Should -Invoke Invoke-SsaQuery -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter { $Query -like '*sys.dm_os_process_memory*sys.dm_os_sys_memory*' }
+        Should -Invoke Invoke-SsaQuery -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter { $Query -like '*RTRIM(object_name)*' -and $Query -like '*Total Server Memory (KB)*' }
     }
-    It 'matches lowercase localized paths against the localized name map' {
-        foreach ($counter in $counterSet.CounterSamples) {
-            foreach ($name in @('LogicalDisk','Memory','Available MBytes','Disk Reads/sec','Disk Writes/sec','Disk Read Bytes/sec','Disk Write Bytes/sec','Free Megabytes','Avg. Disk Queue Length')) {
-                $counter.Path = $counter.Path.Replace($name, 'Localized '+$name)
-            }
-            $counter.Path = $counter.Path.ToLowerInvariant()
+    It 'uses the larger of SQL committed and process physical memory without double counting' {
+        $resources.ProcessMemoryKB = 2097152L
+        (& $script:module { param($b) Get-SsaRawSample $null $b } $bundle).MemoryGB | Should -Be 2
+        $memory.MemoryKB = 4194304L
+        (& $script:module { param($b) Get-SsaRawSample $null $b } $bundle).MemoryGB | Should -Be 4
+    }
+    It 'rejects invalid <Field> observations rather than turning them into zero' -ForEach @(
+        @{Field='KernelTimeMs';Value=$null}, @{Field='UserTimeMs';Value=-1},
+        @{Field='UptimeMs';Value=[double]::NaN}, @{Field='ProcessMemoryKB';Value=[double]::PositiveInfinity},
+        @{Field='HostAvailableMemoryKB';Value=$null}, @{Field='HostTotalMemoryKB';Value=-1}
+    ) {
+        $resources.$Field = $Value
+        { & $script:module { param($b) Get-SsaRawSample $null $b } $bundle } | Should -Throw "*$Field*"
+    }
+    It 'rejects impossible host memory and missing or wrongly typed memory counters' {
+        $resources.HostAvailableMemoryKB = $resources.HostTotalMemoryKB+1
+        { & $script:module { param($b) Get-SsaRawSample $null $b } $bundle } | Should -Throw '*host-memory*'
+        $resources.HostAvailableMemoryKB = 8388608L
+        $memory.CounterType = 272696576
+        { & $script:module { param($b) Get-SsaRawSample $null $b } $bundle } | Should -Throw '*snapshot counter*'
+        $memory = @()
+        { & $script:module { param($b) Get-SsaRawSample $null $b } $bundle } | Should -Throw '*committed-memory counter*'
+    }
+    It 'fails visibly on missing file evidence, invalid file counters or denied DMV access' {
+        $fixture.Files[0].Reads = $null
+        { & $script:module { param($b) Get-SsaRawSample $null $b } $bundle } | Should -Throw '*Reads*'
+        $fixture.Files = @()
+        { & $script:module { param($b) Get-SsaRawSample $null $b } $bundle } | Should -Throw '*file I/O observations*'
+        Mock Invoke-SsaQuery -ModuleName SimpleSqlAssessment { throw 'VIEW SERVER PERFORMANCE STATE denied.' }
+        { & $script:module { param($b) Get-SsaRawSample $null $b } $bundle } | Should -Throw '*PERFORMANCE STATE denied*'
+    }
+    It 'keeps absent volume space unknown instead of reporting zero free space' {
+        foreach ($file in $fixture.Files) { $file.VolumeTotalBytes = $null; $file.VolumeAvailableBytes = $null }
+        $sample = & $script:module { param($b) Get-SsaRawSample $null $b } $bundle
+        $sample.Volumes.Count | Should -Be 0
+    }
+    It 'checks SQL DMVs in prerequisites and skips them only for a static-only check' {
+        Mock Initialize-SsaSqlLibrary -ModuleName SimpleSqlAssessment {}
+        Mock New-SsaSqlConnection -ModuleName SimpleSqlAssessment { New-Object IO.MemoryStream }
+        $checks = @(Test-SsaPrerequisite -SqlInstance fixture)
+        ($checks | Where-Object Check -EQ SqlPerformanceDmvs).Passed | Should -BeTrue
+        @($checks | Where-Object { -not $_.Passed }).Count | Should -Be 0
+        $static = @(Test-SsaPrerequisite -SqlInstance fixture -SkipPerformance)
+        @($static | Where-Object Check -EQ SqlPerformanceDmvs).Count | Should -Be 0
+        Should -Invoke Get-Counter -ModuleName SimpleSqlAssessment -Times 0 -Exactly
+        Mock Invoke-SsaQuery -ModuleName SimpleSqlAssessment { throw 'Required SQL DMV is inaccessible.' }
+        $denied = @(Test-SsaPrerequisite -SqlInstance fixture)
+        ($denied | Where-Object Check -EQ SourceOrSqlDmvs).Passed | Should -BeFalse
+        ($denied | Where-Object Check -EQ SourceOrSqlDmvs).Message | Should -BeLike '*inaccessible*'
+    }
+    It 'uses <Authentication> for source and performance prerequisite checks' -ForEach @(
+        @{Authentication='EntraInteractive'}, @{Authentication='EntraManagedIdentity'},
+        @{Authentication='EntraServicePrincipal'}, @{Authentication='EntraDefault'}
+    ) {
+        Mock Initialize-SsaSqlLibrary -ModuleName SimpleSqlAssessment {}
+        Mock New-SsaSqlConnection -ModuleName SimpleSqlAssessment { New-Object IO.MemoryStream }
+        $options = @{ Authentication = $Authentication; UserId = 'fixture-identity-hint'; Credential = $null }
+        if ($Authentication -eq 'EntraServicePrincipal') {
+            $options.UserId = ''
+            $secret = New-Object Security.SecureString; $secret.AppendChar('x')
+            $options.Credential = New-Object Management.Automation.PSCredential('fixture-client-id', $secret)
         }
-        foreach ($name in @('LogicalDisk','Memory','Available MBytes','Disk Reads/sec','Disk Writes/sec','Disk Read Bytes/sec','Disk Write Bytes/sec','Free Megabytes','Avg. Disk Queue Length')) {
-            $names[$name] = 'Localized '+$name
+        $checks = @(Test-SsaPrerequisite -SqlInstance fixture @options)
+        @($checks | Where-Object { -not $_.Passed }).Count | Should -Be 0
+        Should -Invoke New-SsaSqlConnection -ModuleName SimpleSqlAssessment -Times 1 -Exactly -ParameterFilter {
+            $Authentication -eq $options.Authentication -and $UserId -eq $options.UserId -and $Credential -eq $options.Credential
         }
-        $sample = & $script:module { Get-SsaWindowsSample -ComputerName fixture -SqlProcessId 200 -LogicalProcessors 4 }
-        $sample.HostIops | Should -Be 15
-        $sample.HostThroughputMBps | Should -Be 3
-        $sample.DiskPressure[0].AvgQueueLength | Should -Be 2.5
-        $sample.Volumes[0].FreeGB | Should -Be 10
-    }
-    It 'still rejects missing required disk observations' {
-        $counterSet.CounterSamples = @($counterSet.CounterSamples | Where-Object { $_.Path -ne '\\fixture\LogicalDisk(_Total)\Disk Writes/sec' })
-        { & $script:module { Get-SsaWindowsSample -ComputerName fixture -SqlProcessId 200 -LogicalProcessors 4 } } | Should -Throw '*host memory/disk*'
-    }
-    It 'still rejects invalid disk counters and missing per-volume queue observations' {
-        $disk = $counterSet.CounterSamples | Where-Object { $_.Path -eq '\\fixture\LogicalDisk(_Total)\Disk Writes/sec' }
-        $disk.Status = 1
-        { & $script:module { Get-SsaWindowsSample -ComputerName fixture -SqlProcessId 200 -LogicalProcessors 4 } } | Should -Throw '*invalid data*'
-        $disk.Status = 0
-        $counterSet.CounterSamples = @($counterSet.CounterSamples | Where-Object { $_.Path -ne '\\fixture\LogicalDisk(C:)\Avg. Disk Queue Length' })
-        { & $script:module { Get-SsaWindowsSample -ComputerName fixture -SqlProcessId 200 -LogicalProcessors 4 } } | Should -Throw '*per-volume disk queue*'
     }
 }
 Describe 'Rate and usable-duration accounting' {
@@ -105,6 +123,51 @@ Describe 'Rate and usable-duration accounting' {
         $sample.UsableSeconds | Should -Be 30
         ($sample.Databases | Where-Object Database -EQ App).Iops | Should -Be 15
         ($sample.Databases | Where-Object Database -EQ App).ThroughputMBps | Should -Be (122880.0/1MB)
+        $sample.CpuPercent | Should -Be 10
+        $sample.UsedCores | Should -Be 0.4
+        $sample.HostCpuPercent | Should -BeNullOrEmpty
+        $sample.HostIops | Should -BeNullOrEmpty
+        $sample.HostThroughputMBps | Should -BeNullOrEmpty
+        @($sample.DiskPressure).Count | Should -Be 0
+    }
+    It 'normalizes SQL CPU time across processors using server monotonic elapsed time' {
+        $a = New-TestRawSample 0; $b = New-TestRawSample 30
+        $b.SqlCpu.KernelTimeMs = $a.SqlCpu.KernelTimeMs+15000
+        $b.SqlCpu.UserTimeMs = $a.SqlCpu.UserTimeMs+45000
+        $sample = & $script:module {param($a,$b) ConvertTo-SsaRateSample $a $b 30} $a $b
+        $sample.UsedCores | Should -Be 2
+        $sample.CpuPercent | Should -Be 50
+        $b.SqlCpu.UptimeMs = $a.SqlCpu.UptimeMs+60000
+        $sample = & $script:module {param($a,$b) ConvertTo-SsaRateSample $a $b 30} $a $b
+        $sample.UsedCores | Should -Be 1
+        $sample.CpuPercent | Should -Be 25
+    }
+    It 'rebaselines on CPU counter resets, non-increasing server time and CPU topology changes' {
+        $a = New-TestRawSample 0
+        foreach ($field in @('KernelTimeMs','UserTimeMs','UptimeMs','LogicalProcessors')) {
+            $b = New-TestRawSample 30
+            $b.SqlCpu.$field = $a.SqlCpu.$field-1
+            $sample = & $script:module {param($a,$b) ConvertTo-SsaRateSample $a $b 30} $a $b
+            $sample.UsableSeconds | Should -Be 0
+            $sample.UsedCores | Should -BeNullOrEmpty
+            $sample.Databases.Count | Should -Be 0
+        }
+        $b = New-TestRawSample 30; $b.SqlCpu.UptimeMs = $a.SqlCpu.UptimeMs
+        (& $script:module {param($a,$b) ConvertTo-SsaRateSample $a $b 30} $a $b).UsableSeconds | Should -Be 0
+    }
+    It 'preserves saved legacy rates for offline latency derivation without mixing CPU sources' {
+        $a = New-TestRawSample 0; $b = New-TestRawSample 30
+        foreach ($raw in @($a,$b)) {
+            $raw.PSObject.Properties.Remove('SqlCpu')
+            $raw | Add-Member NoteProperty Windows ([pscustomobject]@{CpuPercent=10;UsedCores=0.4;HostCpuPercent=15;HostIops=10;HostThroughputMBps=1})
+        }
+        $sample = & $script:module {param($a,$b) ConvertTo-SsaRateSample $a $b 30} $a $b
+        $sample.UsableSeconds | Should -Be 30
+        $sample.UsedCores | Should -Be 0.4
+        $sample.HostIops | Should -Be 10
+        $sample.FileIoLatency.Count | Should -Be 2
+        $new = New-TestRawSample 60
+        (& $script:module {param($a,$b) ConvertTo-SsaRateSample $a $b 30} $b $new).UsableSeconds | Should -Be 0
     }
     It 'rebaselines after a SQL restart, PID change, or counter decrease' {
         $a = New-TestRawSample 30
@@ -143,6 +206,7 @@ Describe 'Durable capture' {
     It 'persists and resumes completed captures without duplicating samples' {
         $state = Start-SsaPerformanceCapture -CollectionPath $script:collection -Duration ([timespan]::FromSeconds(1)) -SampleIntervalSeconds 1
         $state.State | Should -Be 'Completed'
+        $state.PerformanceSource | Should -Be SqlDmv
         $state.UsableSeconds | Should -Be 1
         $state.LastSequence | Should -Be 2
         $resumed = Resume-SsaPerformanceCapture -CollectionPath $script:collection
@@ -183,6 +247,31 @@ Describe 'Durable capture' {
         $analysis.WallSeconds | Should -Be 11
         $analysis.Gaps.Count | Should -Be 1
     }
+    It 'starts and resumes <Authentication> captures without persisting identity inputs' -ForEach @(
+        @{Authentication='EntraInteractive'}, @{Authentication='EntraManagedIdentity'},
+        @{Authentication='EntraServicePrincipal'}, @{Authentication='EntraDefault'}
+    ) {
+        $options = @{ Authentication = $Authentication; UserId = 'fixture-identity-hint'; Credential = $null }
+        if ($Authentication -eq 'EntraServicePrincipal') {
+            $options.UserId = ''
+            $secret = New-Object Security.SecureString; $secret.AppendChar('x')
+            $options.Credential = New-Object Management.Automation.PSCredential('fixture-client-id', $secret)
+        }
+        & $script:module { $script:FixtureFailure = $true }
+        { Start-SsaPerformanceCapture -CollectionPath $script:collection -Duration ([timespan]::FromSeconds(1)) -SampleIntervalSeconds 1 @options } | Should -Throw '*Injected*'
+        $checkpoint = Get-Content -LiteralPath (Join-Path $script:collection 'capture.json') -Raw
+        $checkpoint | Should -Not -Match 'fixture-identity-hint|fixture-client-id|"(UserId|Credential|Password|AccessToken)"\s*:'
+        & $script:module { $script:FixtureFailure = $false; $script:FixtureSecond = 10 }
+        $state = Resume-SsaPerformanceCapture -CollectionPath $script:collection @options
+        $state.State | Should -Be Completed
+        $state.UsableSeconds | Should -Be 1
+        Should -Invoke New-SsaSqlConnection -ModuleName SimpleSqlAssessment -Times 2 -Exactly -ParameterFilter {
+            $Authentication -eq $options.Authentication -and $UserId -eq $options.UserId -and $Credential -eq $options.Credential
+        }
+        foreach ($file in @(Get-ChildItem -LiteralPath $script:collection -Filter '*.json' -Recurse)) {
+            (Get-Content -LiteralPath $file.FullName -Raw) | Should -Not -Match 'fixture-identity-hint|fixture-client-id|"(UserId|Credential|Password|AccessToken)"\s*:'
+        }
+    }
     It 'rejects changed checkpoint configuration instead of mixing settings' {
         $null = Start-SsaPerformanceCapture -CollectionPath $script:collection -Duration ([timespan]::FromSeconds(1)) -SampleIntervalSeconds 1
         $path = Join-Path $script:collection 'capture.json'
@@ -190,6 +279,28 @@ Describe 'Durable capture' {
         $checkpoint.SampleIntervalSeconds = 60
         [IO.File]::WriteAllText($path,($checkpoint | ConvertTo-Json))
         { Resume-SsaPerformanceCapture -CollectionPath $script:collection } | Should -Throw '*configuration was modified*'
+    }
+    It 'includes the DMV source in checkpoint integrity validation' {
+        $null = Start-SsaPerformanceCapture -CollectionPath $script:collection -Duration ([timespan]::FromSeconds(1)) -SampleIntervalSeconds 1
+        $path = Join-Path $script:collection 'capture.json'
+        $checkpoint = Get-Content -Raw $path | ConvertFrom-Json
+        $checkpoint.PerformanceSource = 'Windows'
+        [IO.File]::WriteAllText($path,($checkpoint | ConvertTo-Json))
+        { Resume-SsaPerformanceCapture -CollectionPath $script:collection } | Should -Throw '*configuration was modified*'
+    }
+    It 'keeps completed legacy captures readable but refuses to append a different performance source' {
+        $null = Start-SsaPerformanceCapture -CollectionPath $script:collection -Duration ([timespan]::FromSeconds(1)) -SampleIntervalSeconds 1
+        $path = Join-Path $script:collection 'capture.json'
+        $checkpoint = Get-Content -Raw $path | ConvertFrom-Json
+        $checkpoint.PSObject.Properties.Remove('PerformanceSource')
+        $checkpoint.ConfigurationHash = & $script:module { Get-SsaCaptureConfigurationHash 1 1 }
+        [IO.File]::WriteAllText($path,($checkpoint | ConvertTo-Json))
+        (Resume-SsaPerformanceCapture -CollectionPath $script:collection).State | Should -Be Completed
+        $checkpoint.RequestedSeconds = 10
+        $checkpoint.ConfigurationHash = & $script:module { Get-SsaCaptureConfigurationHash 10 1 }
+        [IO.File]::WriteAllText($path,($checkpoint | ConvertTo-Json))
+        { Resume-SsaPerformanceCapture -CollectionPath $script:collection } | Should -Throw '*Create a new collection*'
+        @(Get-ChildItem (Join-Path $script:collection 'performance') -Filter 'sample-*.json').Count | Should -Be 2
     }
     It 'rejects a second writer without changing the first writer checkpoint' {
         $lock = [IO.File]::Open((Join-Path $script:collection 'capture.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)

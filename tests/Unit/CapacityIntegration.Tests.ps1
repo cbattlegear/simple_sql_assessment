@@ -34,6 +34,33 @@ Describe 'Sizing against the shipped capacity catalogs' {
         $vm.TempdbPlacement | Should -Be LocalTemporary
         ($vm.DiskLayout | Where-Object Role -EQ Os).Count | Should -Be 1
     }
+    It 'sizes SQL-only observations without manufacturing host CPU, I/O or queue measurements' {
+        $analysis = & $script:module {param($p) Get-SsaPerformanceAnalysis $p (Read-SsaBundle $p)} $script:collection
+        $analysis.PerformanceSource | Should -Be SqlDmv
+        $analysis.MissingMetrics | Should -Be @('HostIops','HostThroughputMBps','HostCpuPercent','DiskPressure')
+        $cpuCoverage = $analysis.MetricCoverage | Where-Object Metric -EQ UsedCores
+        $cpuCoverage.SamplesObserved | Should -Be 2
+        $cpuCoverage.UsableSamples | Should -Be 2
+        ($analysis.MetricCoverage | Where-Object Metric -EQ HostIops).SamplesObserved | Should -Be 0
+        @($analysis.Summary | Where-Object Metric -In @('HostIops','HostThroughputMBps','HostCpuPercent')).Count | Should -Be 0
+        $analysis.StorageAssessment.SqlVolumeQueueLength | Should -BeNullOrEmpty
+        $analysis.StorageAssessment.QueueObservedSeconds | Should -Be 0
+        $items = @(Get-SsaSkuRecommendation -CollectionPath $script:collection)
+        @($items | Where-Object Status -NE Provisional).Count | Should -Be 0
+        foreach ($vm in @($items | Where-Object Target -EQ SqlVm)) {
+            $vm.Reason | Should -BeLike '*Missing host metrics are not zero*'
+            ($vm.Constraints | Where-Object Resource -EQ CPU).Required | Should -Be 0.48
+            ($vm.Constraints | Where-Object Resource -EQ Memory).Required | Should -Be 9.6
+        }
+    }
+    It 'keeps SQL CPU and memory mandatory even though host-only metrics are optional' {
+        $analysis = & $script:module {param($p) Get-SsaPerformanceAnalysis $p (Read-SsaBundle $p)} $script:collection
+        foreach ($sample in $analysis.Samples) { $sample.UsedCores = $null }
+        Mock Get-SsaPerformanceAnalysis -ModuleName SimpleSqlAssessment { $analysis }
+        $items = @(Get-SsaSkuRecommendation -CollectionPath $script:collection)
+        @($items | Where-Object Status -NE Unavailable).Count | Should -Be 0
+        foreach ($item in $items) { $item.Reason | Should -BeLike '*SQL CPU/memory*' }
+    }
     It 'preserves unpublished PaaS bounds as null and explicitly unverified' {
         $items = @(Get-SsaSkuRecommendation -CollectionPath $script:collection)
         foreach ($item in @($items | Where-Object { $_.Target -ne 'SqlVm' })) {

@@ -46,7 +46,8 @@ $bundle.Diagnostics = @([pscustomobject]@{
     Message='SYNTHETIC EXAMPLE ONLY. No SQL source was contacted. Capture is partial, contains an intentional gap, and is not a seven-day assessment. Any AHB scenario is an illustrative entitlement assumption.'
 })
 $null = Save-TestBundle $collection $bundle
-$previous = $null; $usable = 0.0
+$previous = $null; $usable = 0.0; $lastSecond = 0
+$kernelTimeMs = 100000.0; $userTimeMs = 200000.0
 foreach ($index in 0..288) {
     $second = $index*300
     if ($index -ge 120) { $second += 3600 }
@@ -61,10 +62,12 @@ foreach ($index in 0..288) {
     }
     $raw | Add-Member NoteProperty ClientSnapshot ([pscustomobject]@{Timestamp=$raw.Timestamp;Status='Collected';Rows=$snapshotRows;Error=$null})
     $raw.MemoryGB = 6 + [Math]::Abs([Math]::Sin($index/18.0))*3
-    $raw | Add-Member NoteProperty HostUsedMemoryGB (12+$raw.MemoryGB)
-    $raw.Windows.UsedCores = 0.5+[Math]::Abs([Math]::Sin($index/13.0))*2
-    $raw.Windows.CpuPercent = $raw.Windows.UsedCores/4*100
-    $raw.Windows.HostCpuPercent = $raw.Windows.CpuPercent+10
+    $raw.HostUsedMemoryGB = 12+$raw.MemoryGB
+    $usedCores = 0.5+[Math]::Abs([Math]::Sin($index/13.0))*2
+    $kernelTimeMs += ($second-$lastSecond)*1000*$usedCores*0.2
+    $userTimeMs += ($second-$lastSecond)*1000*$usedCores*0.8
+    $raw.SqlCpu.KernelTimeMs = [long]$kernelTimeMs
+    $raw.SqlCpu.UserTimeMs = [long]$userTimeMs
     ($raw.Files | Where-Object DatabaseId -EQ 5).SizeMB = 51200
     ($raw.Files | Where-Object DatabaseId -EQ 2).SizeMB = 4096
     $raw.Files += [pscustomobject]@{
@@ -82,13 +85,14 @@ foreach ($index in 0..288) {
         })
     } $collection $bundle $raw $sample ($index+1)
     $previous = $raw
+    $lastSecond = $second
 }
 & $module {
     param($collection,$bundle,$start,$usable)
     Write-SsaJson (Join-Path $collection 'capture.json') ([pscustomobject]@{
-        SchemaVersion='1.0';CollectionId=$bundle.CollectionId;State='Interrupted';RequestedSeconds=604800
+        SchemaVersion='1.0';CollectionId=$bundle.CollectionId;PerformanceSource='SqlDmv';State='Interrupted';RequestedSeconds=604800
         UsableSeconds=$usable;StartedAt=$start.ToString('o');LastSequence=289;SampleIntervalSeconds=300
-        ConfigurationHash=Get-SsaHash ('{0:R}|{1:R}' -f [double]604800,[double]300)
+        ConfigurationHash=Get-SsaCaptureConfigurationHash 604800 300 'SqlDmv'
     })
 } $collection $bundle $start $usable
 $result = Invoke-SsaAssessment -CollectionPath $collection -OutputPath $OutputPath `
