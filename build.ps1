@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([switch]$RestoreDependencies, [switch]$Test, [switch]$Lint, [switch]$Package)
+param(
+    [switch]$RestoreDependencies, [switch]$Test, [switch]$Lint, [switch]$Package,
+    [string]$NuGetSource = $(if ($env:NUGET_SOURCE) { $env:NUGET_SOURCE } else { 'https://api.nuget.org/v3/index.json' })
+)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $versions = Import-PowerShellDataFile (Join-Path $root 'dependencies.psd1')
@@ -25,6 +28,7 @@ if ($RestoreDependencies) {
             Save-Module -Name $name -RequiredVersion $versions[$name] -Path $dependencyRoot -Repository PSGallery -ErrorAction Stop
         }
     }
+    & (Join-Path $root 'tools\Restore-EntraRuntime.ps1') -NuGetSource $NuGetSource
 }
 
 $manifest = Join-Path $root 'src\SimpleSqlAssessment\SimpleSqlAssessment.psd1'
@@ -52,6 +56,12 @@ if ($Lint) {
     if ($issues.Count) { $issues | Format-Table -AutoSize; throw "Static analysis reported $($issues.Count) issue(s)." }
 }
 if ($Package) {
+    $runtimeRoot = Join-Path $root 'src\SimpleSqlAssessment\Dependencies'
+    $runtime = Import-PowerShellDataFile (Join-Path $runtimeRoot 'entra-runtime.psd1')
+    $runtimePath = Join-Path $runtimeRoot $runtime.AssemblyPath
+    if (-not (Test-Path -LiteralPath $runtimePath) -or (Get-FileHash -LiteralPath $runtimePath -Algorithm SHA256).Hash -ne $runtime.AssemblySha256) {
+        throw 'Restore the pinned Entra runtime with build.ps1 -RestoreDependencies before packaging.'
+    }
     $version = (Import-PowerShellDataFile $manifest).ModuleVersion
     $path = Join-Path $root "artifacts\SimpleSqlAssessment-$version.zip"
     [void][IO.Directory]::CreateDirectory((Split-Path $path -Parent))

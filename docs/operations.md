@@ -162,8 +162,33 @@ Other Entra modes reject `-Credential`. `-UserId` is not accepted with Windows,
 SQL, or service principal authentication. Deprecated Entra password authentication
 and caller-supplied access tokens are not exposed.
 
-The pinned SqlClient already supplies these four Entra authentication providers
-on both supported PowerShell editions. Entra connections keep encryption and
+The pinned SqlClient supplies these four Entra authentication providers on both
+supported PowerShell editions. However, the Windows PowerShell assets in
+`SqlServer` 22.4.5.1 bundle a .NET Standard MSAL assembly that lacks the
+`WithParentActivityOrWindow(Func<IWin32Window>)` overload used by the framework
+SqlClient interactive provider. This can fail **before any sign-in prompt**,
+even in a clean process. The module uses the same MSAL version (4.65.0), but
+preloads its official **net462** asset for Windows PowerShell Entra connections.
+The installed `SqlServer` module is left unchanged. PowerShell 7.4+ continues
+using the bundled Core runtime.
+
+Source checkouts must run `build.ps1 -RestoreDependencies` or
+`.\tools\Restore-EntraRuntime.ps1`; packaged ZIPs include the verified asset.
+The restore accepts `-NuGetSource <HTTPS-v3-index>` or the `NUGET_SOURCE`
+environment variable for a package proxy. Package and assembly SHA-256 hashes
+are pinned in `Dependencies\entra-runtime.psd1`. Dependencies are never
+downloaded during module import or assessment.
+
+If an incompatible MSAL assembly was already loaded, the module fails with a
+specific prerequisite error rather than attempting sign-in. `Remove-Module`
+and `Import-Module -Force` cannot unload .NET Framework assemblies. After
+restoring dependencies, close the old shell and launch `powershell.exe -NoProfile`;
+import SimpleSqlAssessment and run it before other Azure/SQL modules.
+`Test-SsaPrerequisite -Authentication EntraInteractive` checks runtime
+compatibility locally without connecting or displaying a sign-in prompt when
+`-SqlInstance` is omitted.
+
+Entra connections keep encryption and
 certificate validation enabled and use a 120-second connection/authentication
 timeout. Certificate trust remains a separate explicit opt-out. Driver token
 acquisition/caching is used for each connection; the module never stores a

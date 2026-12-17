@@ -95,6 +95,33 @@ function Initialize-SsaSqlLibrary {
     $script:SsaSqlLibraryValidated = $true
 }
 
+function Initialize-SsaEntraRuntime {
+    if ($PSVersionTable.PSEdition -ne 'Desktop') { return }
+    if ((Get-Variable -Name SsaEntraRuntimeValidated -Scope Script -ErrorAction SilentlyContinue) -and $script:SsaEntraRuntimeValidated) { return }
+    $directory = Join-Path $script:SsaModuleRoot 'Dependencies'
+    $runtime = Import-PowerShellDataFile (Join-Path $directory 'entra-runtime.psd1')
+    $path = Join-Path $directory $runtime.AssemblyPath
+    if (-not (Test-Path -LiteralPath $path)) {
+        throw 'Windows PowerShell Entra authentication requires the pinned .NET Framework MSAL asset. Run .\tools\Restore-EntraRuntime.ps1 from the repository or extracted package, then use a fresh powershell.exe -NoProfile process. PowerShell 7.4+ uses the bundled Core runtime instead.'
+    }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $runtime.AssemblySha256) {
+        throw 'The .NET Framework MSAL asset does not match its pinned SHA-256. Run .\tools\Restore-EntraRuntime.ps1 to restore it, then start a fresh PowerShell process.'
+    }
+    foreach ($assembly in @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq $runtime.Package })) {
+        if (-not $assembly.Location -or (Get-FileHash -LiteralPath $assembly.Location -Algorithm SHA256 -ErrorAction Stop).Hash -ne $runtime.AssemblySha256) {
+            throw 'An incompatible Microsoft.Identity.Client (MSAL) assembly is already loaded. Start a fresh powershell.exe -NoProfile process and run the assessment before importing other Azure/SQL modules. Remove-Module and Import-Module -Force cannot unload .NET Framework assemblies.'
+        }
+    }
+    Add-Type -Path $path -ErrorAction Stop
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    $builderType = [Microsoft.Identity.Client.PublicClientApplicationBuilder]
+    $parentType = [Func[System.Windows.Forms.IWin32Window]]
+    if (-not $builderType.GetMethod('WithParentActivityOrWindow', [type[]]@($parentType))) {
+        throw 'The loaded MSAL runtime lacks the Windows parent-window method required by SqlClient. Restore the pinned Entra runtime and start a fresh powershell.exe -NoProfile process.'
+    }
+    $script:SsaEntraRuntimeValidated = $true
+}
+
 function Resolve-SsaSqlAuthentication {
     param(
         [ValidateSet('Auto','Windows','Sql','EntraInteractive','EntraManagedIdentity','EntraServicePrincipal','EntraDefault')]
@@ -128,6 +155,7 @@ function New-SsaSqlConnection {
     $ErrorActionPreference = 'Stop'
     $Authentication = Resolve-SsaSqlAuthentication -Authentication $Authentication -Credential $Credential -UserId $UserId
     Initialize-SsaSqlLibrary
+    if ($Authentication -like 'Entra*') { Initialize-SsaEntraRuntime }
     $builder = New-Object Microsoft.Data.SqlClient.SqlConnectionStringBuilder
     $builder['Data Source'] = $SqlInstance
     $builder['Initial Catalog'] = $Database

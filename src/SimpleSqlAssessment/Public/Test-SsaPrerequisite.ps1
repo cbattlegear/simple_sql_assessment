@@ -7,14 +7,16 @@ function Test-SsaPrerequisite {
         [string]$Authentication = 'Auto',
         [string]$UserId
     )
-    $null = Resolve-SsaSqlAuthentication -Authentication $Authentication -Credential $Credential -UserId $UserId
+    $resolvedAuthentication = Resolve-SsaSqlAuthentication -Authentication $Authentication -Credential $Credential -UserId $UserId
     $checks = New-Object 'System.Collections.Generic.List[object]'
     $checks.Add([pscustomobject]@{ Check = 'WindowsX64'; Passed = ($env:OS -eq 'Windows_NT' -and [Environment]::Is64BitProcess); Message = 'Windows x64 is required.' })
     try {
         Initialize-SsaSqlLibrary
+        if ($resolvedAuthentication -like 'Entra*') { Initialize-SsaEntraRuntime }
         $checks.Add([pscustomobject]@{ Check = 'SqlLibraries'; Passed = $true; Message = 'Pinned SQL connectivity and ScriptDom libraries loaded.' })
     } catch {
         $checks.Add([pscustomobject]@{ Check = 'SqlLibraries'; Passed = $false; Message = $_.Exception.Message })
+        return $checks.ToArray()
     }
     if ($SqlInstance) {
         $connection = $null

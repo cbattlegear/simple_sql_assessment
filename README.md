@@ -54,6 +54,21 @@ module supplies SqlClient and ScriptDom; PowerShell editions use separate
 runtime assets. Use a fresh PowerShell process if another SQL library is loaded.
 See [permissions and operations](docs/operations.md) before collecting.
 
+For Entra authentication in **Windows PowerShell 5.1**, source checkouts also
+need the pinned .NET Framework MSAL asset. `build.ps1 -RestoreDependencies`
+restores it automatically; packaged ZIPs include it. To restore just that asset:
+
+```powershell
+.\tools\Restore-EntraRuntime.ps1
+# For networks using the Microsoft package proxy:
+.\tools\Restore-EntraRuntime.ps1 `
+    -NuGetSource 'https://packagefeedproxy.microsoft.io/nuget/v3/index.json'
+```
+
+The restore validates pinned package and assembly SHA-256 hashes and does not
+modify the installed `SqlServer` module. Module import and assessment never
+download dependencies. PowerShell 7.4+ uses `SqlServer`'s separate Core assets.
+
 ## Run an assessment
 
 ```powershell
@@ -119,8 +134,9 @@ server, grant permissions, or add Azure SQL/Fabric endpoints as supported
 assessment sources. A Copilot/Microsoft account connection is not required by
 the module; sign-in happens through SqlClient when you run a SQL-connected command.
 
-All four Entra modes use the providers bundled with pinned `SqlServer` 22.4.5.1;
-no dependency change or caller-managed access token is required. Entra connections
+All four Entra modes use the providers bundled with pinned `SqlServer` 22.4.5.1.
+Windows PowerShell preloads the matching .NET Framework MSAL asset described
+above; no caller-managed access token is required. Entra connections
 allow 120 seconds for connection/authentication; Windows and SQL retain 15 seconds.
 Invalid credential/mode combinations fail instead of falling back to another identity.
 See [authentication and recovery](docs/operations.md#authentication-and-long-captures)
